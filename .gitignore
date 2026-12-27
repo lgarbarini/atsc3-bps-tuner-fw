@@ -1,0 +1,37 @@
+/target/
+**/*.rs.bk
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+**/__pycache__
+
+# Local architectural / project plans (not tracked)
+/plans/
+
+# NanoVNA / bench S11 captures (local only)
+/s11/
+/captures
+/tools/ldpc-host/target/
+/tools/fft-host/target/
+/tools/l1d-parse-host/target/
+
+# Logs and generated output
+*.log
+/analysis/out/
+/.claude/
+
+# Vendor firmware: supply your own (see README)
+/fw/*.fw
+
+# Third-party material, not redistributed
+/images/
+/analysis/ref/gpsdo_*.csv
+/analysis/ref/timelab_*.csv
+/analysis/ref/morion_*.csv
+
+# Local notes and drafts
+/BLOG.md
+/UC_PORTING.md
+/analysis/analyze_bps.py

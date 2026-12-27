@@ -1,0 +1,79 @@
+/* Linker template. `build.rs` copies this to OUT_DIR/memory.x (and, with
+   feature `psram-tables`, retargets `.flash_tables` at PSRAM). Do not rename
+   this file back to `memory.x`: ld finds INCLUDE targets in the crate root
+   before the OUT_DIR copy, and the feature rewrite would be ignored. */
+MEMORY {
+    /* Raspberry Pi Pico 2 (RP2350): 4 MiB external QSPI flash.
+     *
+     * Split so day-to-day `probe-rs run/download` can skip the multi‑MiB
+     * LDPC/OFDM tables (`--skip-section .flash_tables`). Flash tables once
+     * with tools/flash_tables.sh after a clean chip or table regen.
+     */
+    FLASH : ORIGIN = 0x10000000, LENGTH = 1024K
+    /* Persistent table bank — not rewritten by the default runner. */
+    FLASH_TABLES : ORIGIN = 0x10100000, LENGTH = 3072K
+
+    /* Striped mapping of SRAM0-SRAM7. */
+    RAM : ORIGIN = 0x20000000, LENGTH = 512K
+    /* Banks 8+9 adjacent (direct-mapped). Core1 stack. */
+    SRAM89 : ORIGIN = 0x20080000, LENGTH = 8K
+}
+
+SECTIONS {
+    /* Boot ROM info — must live in the first 4K of flash. */
+    .start_block : ALIGN(4)
+    {
+        __start_block_addr = .;
+        KEEP(*(.start_block));
+        KEEP(*(.boot_info));
+    } > FLASH
+} INSERT AFTER .vector_table;
+
+_stext = ADDR(.start_block) + SIZEOF(.start_block);
+
+SECTIONS {
+    /* picotool 'Binary Info' entries. */
+    .bi_entries : ALIGN(4)
+    {
+        __bi_entries_start = .;
+        KEEP(*(.bi_entries));
+        . = ALIGN(4);
+        __bi_entries_end = .;
+    } > FLASH
+} INSERT AFTER .text;
+
+/* LDPC CSR + OFDM blobs: XIP from a fixed bank; skip on app flash. */
+SECTIONS {
+    .flash_tables : ALIGN(4)
+    {
+        __flash_tables_start = .;
+        KEEP(*(.flash_tables .flash_tables.*));
+        . = ALIGN(4);
+        __flash_tables_end = .;
+    } > FLASH_TABLES
+}
+
+SECTIONS {
+    /* Boot ROM extra info / signature block, after everything else in FLASH. */
+    .end_block : ALIGN(4)
+    {
+        __end_block_addr = .;
+        __flash_binary_end = .;
+    } > FLASH
+} INSERT AFTER .uninit;
+
+PROVIDE(start_to_end = __end_block_addr - __start_block_addr);
+PROVIDE(end_to_start = __start_block_addr - __end_block_addr);
+
+/* Banked SRAM8+SRAM9. Core 1 stack. The psram-tables link (build.rs) splits
+   this region so the BP loop is not placed in striped RAM: that RAM is also
+   Core 0's stack, which grows down from 0x20080000. */
+SECTIONS {
+    .sram89 (NOLOAD) : ALIGN(8)
+    {
+        *(.sram89 .sram89.*)
+    } > SRAM89
+}
+
+EXTERN(__DEFMT_MARKER_START);
+EXTERN(__DEFMT_MARKER_END);

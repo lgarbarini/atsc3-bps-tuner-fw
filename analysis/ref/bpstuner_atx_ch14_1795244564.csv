@@ -1,0 +1,18 @@
+# BPSTuner disciplined PPS vs GPSDO, Austin Ch 14, Nov 21 (bps-atx-cc-1795244564.log, 8.7 h).
+# From out/atx-ch14-1795244564_stats.txt (plot_stability.py, +PPSDIFF).
+# Trace: BPSTuner Austin Ch 14 vs GPSDO (Nov 21, 8.7 h)
+# Instrument: BPSTuner PPSDIFF (RP2350 PIO)
+# Notes: Ref = LBE-1421 GPSDO PPS
+# tau_s,adev
+1,1.42e-08
+2,6.711e-09
+5,2.789e-09
+10,1.425e-09
+20,7.41e-10
+50,3.56e-10
+100,2.12e-10
+200,1.28e-10
+500,7.2e-11
+1000,4.6e-11
+2000,2.6e-11
+5000,1.5e-11

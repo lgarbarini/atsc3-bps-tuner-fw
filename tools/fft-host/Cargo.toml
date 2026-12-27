@@ -1,0 +1,15 @@
+[package]
+name = "fft-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host check of the firmware FFT (src/l1dec/fft.rs) against an f64 DFT reference"
+
+[workspace]
+
+[dependencies]
+num-complex = { version = "0.4", default-features = false }
+libm = "0.2"
+
+[profile.release]
+opt-level = 3

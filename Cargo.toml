@@ -1,0 +1,71 @@
+[package]
+name = "atsc3-bps-tuner-fw"
+version = "0.1.0"
+edition = "2021"
+description = "BPSTuner firmware: ATSC 3.0 broadcast time receiver for the RP2350"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/lgarbarini/atsc3-bps-tuner-fw"
+
+[[bin]]
+name = "bringup"
+path = "src/main.rs"
+test = false
+
+# One-way 24 MHz BOOTSEL OTP. Not the day-to-day image.
+# Flash yourself: cargo run --release --bin usb-bringup
+# Plain `cargo run` builds `bringup` and does not burn OTP.
+[[bin]]
+name = "usb-bringup"
+path = "src/bin/usb_bringup.rs"
+test = false
+
+[dependencies]
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+rp235x-hal = { version = "0.3", features = ["critical-section-impl", "binary-info"] }
+embedded-hal = "1.0"
+fugit = "0.3"
+
+pio = "0.2"
+pio-proc = "0.2"
+nb = "1.1"
+heapless = "0.8"
+critical-section = "1.2"
+
+defmt = "1.0"
+defmt-rtt = "1.0"
+panic-probe = { version = "0.3", features = ["print-defmt"] }
+
+# Fixed-point complex math for the bring-up DDC / correlator. no_std friendly.
+num-complex = { version = "0.4", default-features = false }
+libm = "0.2"
+
+# USB-CDC for `bringup` when `--features usb-cdc` is on.
+# `usb-bringup` does not enumerate USB; it only programs BOOTSEL OTP.
+# control-buffer-256 kept for descriptor headroom.
+usb-device = { version = "0.3", features = ["control-buffer-256"] }
+usbd-serial = "0.2"
+
+[features]
+default = []
+# Continuous bootstrap tracking, dual-core L1 decode and 1 PPS output.
+bps-track = []
+# USB CDC serial port with AT commands and log output.
+usb-cdc = []
+# Run clk_sys at 300 MHz (1.20 V core), outside the RP2350 rating. A boot guard
+# drops to BOOTSEL if USB does not come up. Not for use with `psram-tables`.
+sysclk-300 = []
+# Copy the flash tables into PSRAM at boot and run LDPC from SRAM.
+# Needs `bps-track` and tables already flashed (tools/flash_tables.sh).
+psram-tables = []
+
+[profile.dev]
+opt-level = 1
+debug = 2
+lto = false
+
+[profile.release]
+opt-level = 3
+debug = 2
+lto = true
+codegen-units = 1

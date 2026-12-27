@@ -1,0 +1,19 @@
+# Receiver TCXO, free-running (AT+FREERUN=1), vs LBE-1421 GPSDO PPS.
+# From analysis/freerun.py on ch7-sm-1794804817.log (6143 s). Below ~50 s this is
+# the PPSDIFF readout floor (~8 ns white PM), not the TCXO.
+# Trace: BPSTuner TCXO free-running
+# Instrument: BPSTuner PPSDIFF (RP2350 PIO)
+# Notes: Ref = LBE-1421 GPSDO PPS
+# tau_s,adev
+1,1.399e-08
+2,6.804e-09
+5,2.797e-09
+10,1.39e-09
+20,7.08e-10
+50,3.5e-10
+100,3.97e-10
+200,6.24e-10
+500,1.162e-09
+1000,1.308e-09
+2000,1.82e-09
+3070,3.277e-09

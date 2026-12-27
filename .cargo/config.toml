@@ -1,0 +1,23 @@
+# RP2350 (Cortex-M33, ARM) target. The Pico 2 module on BPSTuner is run from
+# its ARM cores (not the Hazard3 RISC-V cores).
+[target.thumbv8m.main-none-eabihf]
+rustflags = [
+    "-C", "link-arg=--nmagic",
+    "-C", "link-arg=-Tlink.x",
+    "-C", "link-arg=-Tdefmt.x",
+    "-C", "target-cpu=cortex-m33",
+]
+# Flash + attach RTT. Skip .flash_tables (LDPC/OFDM bank @ 0x10100000) so
+# day-to-day runs only rewrite ~code. First time / table regen:
+#   ./tools/flash_tables.sh   # or ./tools/flash_all.sh
+runner = "probe-rs run --chip RP235x --preverify --skip-section .flash_tables"
+
+[build]
+target = "thumbv8m.main-none-eabihf"
+
+[env]
+# Bring-up wants the chatty logs; drop to "info" once things are stable.
+DEFMT_LOG = "debug"
+# 1 KiB: USB CDC is the field log; RTT only matters with a probe attached.
+# The 3 KiB this frees goes to Core 0's stack.
+DEFMT_RTT_BUFFER_SIZE = "1024"

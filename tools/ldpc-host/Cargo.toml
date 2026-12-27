@@ -1,0 +1,18 @@
+[package]
+name = "ldpc-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host A/B harness for the firmware LDPC decoders (src/l1dec/fec.rs)"
+
+[workspace]
+
+[dependencies]
+num-complex = { version = "0.4", default-features = false }
+
+[features]
+# Mirror the firmware feature names fec.rs tests with cfg!().
+psram-tables = []
+
+[profile.release]
+opt-level = 3
