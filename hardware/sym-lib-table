@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "TV")(type "KiCad")(uri "${KIPRJMOD}/TV.kicad_sym")(options "")(descr ""))
+)

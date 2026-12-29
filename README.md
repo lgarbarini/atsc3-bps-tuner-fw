@@ -1,7 +1,8 @@
 # atsc3-bps-tuner-fw
 
-Firmware for BPSTuner, an RP2350A board that receives the time broadcast by
-ATSC 3.0 (NextGen TV) stations and disciplines a 1 PPS output to it.
+Firmware and hardware design files for BPSTuner, an RP2350A board that receives
+the time broadcast by ATSC 3.0 (NextGen TV) stations and disciplines a 1 PPS
+output to it.
 
 A Si2141 tuner feeds an AD9283 ADC, which the RP2350 samples through PIO. The
 firmware finds the A/321 bootstrap, decodes L1-Basic and L1-Detail from the
@@ -22,8 +23,9 @@ timestamps.
 ## Hardware
 
 The firmware targets the BPSTuner "Fab2" board: RP2350A, Si2141, AD9283
-(25 Msps), a shared 24 MHz TCXO and an optional APS6404L PSRAM. The board
-design files are not part of this repository.
+(25 Msps), a shared 24 MHz TCXO and an optional APS6404L PSRAM. The KiCad 10
+schematics, 4-layer PCB layout, Fab1/Fab2 Gerber archives, 3D STEP model, and
+FreeCAD/STL enclosure are in [hardware/](hardware/).
 
 | GPIO | Function |
 |---|---|
@@ -170,5 +172,7 @@ for desktop computers that preceded this firmware.
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE). The tuner firmware patch is not
-covered and is not distributed here.
+- Firmware and tools: GPL-3.0-or-later. See [LICENSE](LICENSE).
+- Hardware and enclosure (`hardware/`): CERN-OHL-S v2. See
+  [hardware/LICENSE](hardware/LICENSE).
+- The Si2141 tuner firmware patch is not covered and is not distributed here.
