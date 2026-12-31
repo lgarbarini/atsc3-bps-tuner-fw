@@ -37,6 +37,7 @@ LABELS = {
 }
 PALETTE = ["#1f4e79", "#c45911", "#548235", "#5b2c6f", "#7b241c", "#1a5276"]
 PPS_RX = re.compile(r"ext-int_ns=(-?\d+), tai=(\d+)\.(\d+), gap_ms=(\d+)")
+PS_RX = re.compile(r"\bps=(-?\d+)")
 
 
 def pps_from_text(text: str) -> Pps | None:
@@ -47,7 +48,9 @@ def pps_from_text(text: str) -> Pps | None:
     if not match:
         return None
     frac = int(match.group(3).ljust(9, "0")[:9])
-    return Pps(int(match.group(2)) + frac / 1e9, int(match.group(1)), int(match.group(4)))
+    pm = PS_RX.search(text)
+    diff_ns = int(pm.group(1)) / 1000.0 if pm else float(int(match.group(1)))
+    return Pps(int(match.group(2)) + frac / 1e9, diff_ns, int(match.group(4)))
 
 
 # Before the first L1 lock the receiver's TAI counts up from zero.
@@ -164,7 +167,7 @@ def adev_ci(val: float, n: int, m: int, conf: float = 0.683) -> tuple[float, flo
     return (val * math.sqrt(edf / chi2_ppf(1 - a, edf)), val * math.sqrt(edf / chi2_ppf(a, edf)))
 
 
-def adev_curve(ys: list[int]) -> list[tuple[int, float]]:
+def adev_curve(ys: list[float]) -> list[tuple[int, float]]:
     curve = []
     for tau in tau_grid(len(ys)):
         val = oadev_ppb(ys, tau)
@@ -183,15 +186,15 @@ def describe(name: str, pps: list[Pps]) -> list[str]:
     if len(quiet) > 10:
         fit = fit_line(quiet)
         lines.append(
-            f"  quiet {len(quiet)} samples, rate {fit['slope']:.2f} ppb, "
-            f"scatter {fit['sigma']/1e3:.2f} µs rms"
+            f"  quiet {len(quiet)} samples, rate {fit['slope']:.3f} ppb, "
+            f"scatter {fit['sigma']:.2f} ns rms"
         )
-        ys = [int(y) for _, y in quiet]
-        lines.append("  tau (s)   ADEV (ppb)   68% interval     edf")
+        ys = [float(y) for _, y in quiet]
+        lines.append("  tau (s)   ADEV (ppb)   68% interval      edf")
         for tau, val in adev_curve(ys):
             lo, hi = adev_ci(val, len(ys), tau)
             lines.append(
-                f"  {tau:7d}  {val:10.3f}   {lo:7.3f} - {hi:<7.3f} {adev_edf(len(ys), tau):6.1f}"
+                f"  {tau:7d}  {val:10.4f}   {lo:8.4f} - {hi:<8.4f} {adev_edf(len(ys), tau):6.1f}"
             )
     return lines
 
@@ -409,7 +412,7 @@ def _write_adev(
     bands = []
     for pps in series.values():
         quiet = quiet_stretch(pps)
-        ys = [int(y) for _, y in quiet]
+        ys = [float(y) for _, y in quiet]
         curve = adev_curve(ys)
         curves.append(curve)
         bands.append([adev_ci(a, len(ys), t) for t, a in curve])

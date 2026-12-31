@@ -808,16 +808,40 @@ impl Timebase {
         t
     }
 
-    /// Signed distance from `t` to the nearest whole TAI second (ns).
-    /// Positive ⇒ after the second boundary (external late vs our PPS epoch).
+    /// Reconstruct Time96 at `edge` relative to an already-synced `now_cyc`.
+    /// Handles both past edges (`dt >= 0`) and freshly-latched edges that
+    /// arrived right after `now_cyc` (`dt < 0`). Returns `None` if `|dt| > 1 s`.
     #[cfg(all(feature = "bps-track", feature = "usb-cdc"))]
-    pub fn nearest_second_residual_ns(t: Time96) -> i64 {
-        let sub = t.subsec_ns() as i64;
-        if sub <= 500_000_000 {
-            sub
-        } else {
-            sub - 1_000_000_000
+    #[inline]
+    pub fn stamp_at_cyccnt_synced(&self, now_cyc: u32, edge: u32) -> Option<Time96> {
+        let dt = now_cyc.wrapping_sub(edge) as i32;
+        if dt.unsigned_abs() > (SYS_HZ as u32) {
+            return None;
         }
+        let mut t = self.t;
+        if dt >= 0 {
+            t.sub_with_addend(dt as u64, self.addend);
+        } else {
+            t.advance_with_addend((-dt) as u64, self.addend);
+        }
+        Some(t)
+    }
+
+    /// Signed distance from `t` to the nearest whole TAI second (ps), rounded
+    /// to nearest picosecond. Positive ⇒ after the second boundary (external
+    /// late vs our PPS epoch).
+    #[cfg(all(feature = "bps-track", feature = "usb-cdc"))]
+    pub fn nearest_second_residual_ps(t: Time96) -> i64 {
+        let sub = ((t.frac as u64) << 32) | (t.nco as u64);
+        let signed = sub as i64;
+        let prod = (signed as i128) * 1_000_000_000_000i128;
+        let half = 1i128 << 63;
+        let rounded = if prod >= 0 {
+            (prod + half) >> 64
+        } else {
+            -((-prod + half) >> 64)
+        };
+        rounded as i64
     }
 
     pub fn sync(&mut self, cyccnt: u32) {
@@ -867,18 +891,40 @@ impl Timebase {
         ((1u128 << 64) / addend as u128) as u64
     }
 
-    /// `(cycles_until_edge, next_tai_sec)` for the next whole-second boundary.
+    /// `(cycles_until_edge, next_tai_sec)` for the next whole-second boundary,
+    /// rounded to the nearest sysclk cycle.
     pub fn cycles_to_next_second(&self) -> (u64, u32) {
         let phase = ((self.t.frac as u64) << 32) | self.t.nco as u64;
-        let addend = self.addend.max(1);
+        let addend = self.addend.max(1) as u128;
         let next_sec = self.t.sec.wrapping_add(1);
         let remain_phase: u128 = if phase == 0 {
             1u128 << 64
         } else {
             (0u64.wrapping_sub(phase)) as u128
         };
-        let cycles = (remain_phase / addend as u128) as u64;
+        let cycles = ((remain_phase + (addend >> 1)) / addend) as u64;
         (cycles.max(1), next_sec)
+    }
+
+    /// Sysclk cycles from `self.t` to whole TAI second `target_sec`, rounded to
+    /// the nearest cycle. Returns `None` if `target_sec` is in the past or more
+    /// than 4 seconds ahead.
+    pub fn cycles_to_tai_sec(&self, target_sec: u32) -> Option<u32> {
+        let target_ph = (target_sec as u128) << 64;
+        let cur_ph = self.t.phase_u128();
+        if target_ph <= cur_ph {
+            return None;
+        }
+        let dph = target_ph - cur_ph;
+        if dph > (4u128 << 64) {
+            return None;
+        }
+        let addend = self.addend.max(1) as u128;
+        let cycles = (dph + (addend >> 1)) / addend;
+        if cycles > u32::MAX as u128 {
+            return None;
+        }
+        Some(cycles as u32)
     }
 
     #[allow(dead_code)]

@@ -1,23 +1,29 @@
-//! PIO 1 PPS output, status LED, and PPS-input capture.
+//! PIO 1 PPS output, status LED, and dual-interleaved PPS-input capture.
 //!
 //! - **SM0** → GPIO29 (`PIN_PPS_OUT` → MCP1416 → J2)
 //! - **SM1** → GPIO24 (`PIN_LED2`, D3)
-//! - **SM2** → free-running down-counter. On a rising edge of GPIO26
-//!   (`PIN_SYNC_IN`, J3) it pushes X into the RX FIFO. The pin stays SIO;
-//!   `jmp pin` reads the pad input synchronizer and does not take FUNCSEL.
+//! - **SM2 + SM3** → phase-staggered zero-drift down-counters on GPIO26
+//!   (`PIN_SYNC_IN`, J3). Started simultaneously 1 `clk_sys` cycle apart;
+//!   combining both latches gives 1-`clk_sys`-cycle resolution (6.67 ns at
+//!   150 MHz, 3.33 ns at 300 MHz) locked 1:1 to Core 0 `CYCCNT`.
 //!
-//! SM0 and SM1 run the same program and receive the same `(delay, pulse)` pair
-//! so the LED is a true mirror of the PPS high phase — no software timers.
-//!
-//! Only **one** output edge may be in flight (busy gate). After an epoch snap,
-//! [`PpsOut::invalidate`] restarts SM0 and SM1. It does not touch SM2.
+//! SM0 and SM1 share a free-running `pull noblock` program: once armed on the
+//! first whole-second edge, they keep pulsing at 1 Hz in hardware lockstep even
+//! if Core 0 stalls, while Core 0 writes one trimmed `low_count` word per second
+//! to track the NCO addend and PI phase corrections to the single cycle.
 //!
 //! GPIO19 is PSRAM CS. Do not claim it here. PIO0 SM0/SM1 are the ADC.
 
-use pio::{Instruction, InstructionOperands, MovDestination, MovOperation, MovSource};
-use rp235x_hal::pac::PIO1;
+use core::sync::atomic::{fence, Ordering};
+
+use pio::{
+    Instruction, InstructionOperands, JmpCondition, MovDestination, MovOperation, MovSource,
+    SetDestination,
+};
+use rp235x_hal::dma::{Channel, CH1, CH2};
+use rp235x_hal::pac::{dma::ch::ch_ctrl_trig::TREQ_SEL_A, DMA, PIO1};
 use rp235x_hal::pio::{
-    PIOBuilder, PinDir, Running, Rx, StateMachine, Tx, UninitStateMachine, PIO, SM0, SM1, SM2,
+    PIOBuilder, PinDir, Rx, StateMachine, Stopped, Tx, UninitStateMachine, PIO, SM0, SM1, SM2, SM3,
 };
 
 use crate::board;
@@ -27,22 +33,95 @@ use crate::timebase::{Timebase, SYS_HZ, TAI_UTC_OFFSET_S};
 pub const PULSE_MS: u32 = 100;
 
 /// Sysclk cycles for the high phase.
-pub const PULSE_CYCLES: u32 = (SYS_HZ as u32 / 1000) * PULSE_MS; // 15_000_000 @ 150 MHz
+pub const PULSE_CYCLES: u32 = (SYS_HZ as u32 / 1000) * PULSE_MS;
 
-/// Do not arm an edge closer than this (cycles).
+/// `PpsOut` high loop count: `set pins, 1` (1) + `mov y, isr` (1) + `jmp y--`
+/// (`HIGH_COUNT + 1`) = `PULSE_CYCLES`.
+const HIGH_COUNT: u32 = PULSE_CYCLES - 3;
+
+/// `PpsOut` default low loop count (held in X for `pull noblock` fallback):
+/// `set pins, 0` (1) + `pull noblock` (1) + `mov y, osr` (1) + `jmp y--`
+/// (`LOW_COUNT + 1`) = `SYS_HZ - PULSE_CYCLES`.
+const DEFAULT_LOW_COUNT: u32 = (SYS_HZ as u32) - PULSE_CYCLES - 4;
+
+/// Do not arm the initial edge closer than this (cycles).
 const MIN_DELAY_CYCLES: u64 = SYS_HZ / 1_500; // ~667 µs
 
-/// Margin after pulse before allowing another arm (cycles).
-const ARM_COOLDOWN_CYCLES: u64 = SYS_HZ / 750; // ~1.3 ms
+/// Guard band around the falling-edge `pull noblock` (cycles) where Core 0
+/// avoids writing TX0/TX1 so FIFO consumption is never ambiguous.
+const PULL_GUARD_CYCLES: u32 = (SYS_HZ / 100) as u32; // 10 ms
 
-/// One count is two sysclk cycles (13.3 ns at 150 MHz). Reject a latch older
-/// than one second so [`crate::timebase::Timebase::stamp_at_cyccnt`] is not
-/// handed a stale CYCCNT (it returns "now" past that).
-#[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
-const MAX_EDGE_COUNTS: u32 = (crate::timebase::SYS_HZ / 2) as u32;
+/// Window before `pull noblock` in which the next second's `low_count` is queued.
+const QUEUE_WINDOW_CYCLES: u32 = ((SYS_HZ * 3) / 4) as u32; // 750 ms
 
-/// `mov x, ~null` → X = 0xFFFF_FFFF. No side-set: SM2's program has none,
-/// and [`StateMachine::exec_instruction`] encodes with that side-set.
+/// Valid single-second hardware period bounds; outside this, re-sync cleanly.
+const MIN_PERIOD_CYCLES: u32 = PULSE_CYCLES + (SYS_HZ / 10) as u32;
+const MAX_PERIOD_CYCLES: u32 = (SYS_HZ as u32) + (SYS_HZ as u32 / 2);
+
+const PIO1_BASE: usize = 0x5030_0000;
+const PIO1_CTRL_SET: *mut u32 = (PIO1_BASE + 0x2000) as *mut u32;
+const PIO1_CTRL_CLR: *mut u32 = (PIO1_BASE + 0x3000) as *mut u32;
+const PIO1_FSTAT: *const u32 = (PIO1_BASE + 0x004) as *const u32;
+const PIO1_TXF0: *mut u32 = (PIO1_BASE + 0x010) as *mut u32;
+const PIO1_TXF1: *mut u32 = (PIO1_BASE + 0x014) as *mut u32;
+const PIO1_RXF2_ADDR: u32 = (PIO1_BASE + 0x028) as u32;
+const PIO1_RXF3_ADDR: u32 = (PIO1_BASE + 0x02C) as u32;
+
+/// Endless hardware DMA rings for PIO1 SM2 (even) and SM3 (odd) capture FIFOs.
+/// 128 words (512 B) per channel = 128 ms @ 1 kHz, 25.6 ms @ 5 kHz, 12.8 ms @ 10 kHz.
+const CAP_RING_WORDS: usize = 128;
+const CAP_RING_MASK: usize = CAP_RING_WORDS - 1;
+/// `RING_SIZE = 9` wraps the low 9 bits of `WRITE_ADDR` (2^9 = 512 bytes).
+const CAP_RING_SIZE_BITS: u8 = 9;
+
+#[repr(C, align(512))]
+struct CapDmaRing([u32; CAP_RING_WORDS]);
+
+static mut CAP_RING_EVEN: CapDmaRing = CapDmaRing([0; CAP_RING_WORDS]);
+static mut CAP_RING_ODD: CapDmaRing = CapDmaRing([0; CAP_RING_WORDS]);
+
+/// Configure an RP2350 DMA channel in endless write-ring mode draining a PIO RX FIFO.
+unsafe fn start_cap_dma(ch_idx: usize, rxf_addr: u32, ring_addr: u32, treq: TREQ_SEL_A) {
+    let dma = &*DMA::PTR;
+    let ch = dma.ch(ch_idx);
+    ch.ch_ctrl_trig().write(|w| w.en().clear_bit());
+    ch.ch_read_addr().write(|w| w.bits(rxf_addr));
+    ch.ch_write_addr().write(|w| w.bits(ring_addr));
+    ch.ch_trans_count()
+        .write(|w| w.mode().endless().count().bits(1));
+    ch.ch_ctrl_trig().write(|w| {
+        w.en()
+            .set_bit()
+            .data_size()
+            .size_word()
+            .incr_read()
+            .clear_bit()
+            .incr_write()
+            .set_bit()
+            .ring_size()
+            .bits(CAP_RING_SIZE_BITS)
+            .ring_sel()
+            .set_bit()
+            .chain_to()
+            .bits(ch_idx as u8)
+            .treq_sel()
+            .variant(treq)
+            .irq_quiet()
+            .set_bit()
+    });
+}
+
+#[inline]
+fn cap_dma_wr_idx(ch_idx: usize, ring_base: u32) -> usize {
+    let addr = unsafe { (&*DMA::PTR).ch(ch_idx).ch_write_addr().read().bits() };
+    ((addr.wrapping_sub(ring_base) as usize) >> 2) & CAP_RING_MASK
+}
+
+const SM01_ENABLE: u32 = 0b0011;
+const SM01_RESTART: u32 = 0b0011 << 4;
+const SM23_ENABLE: u32 = 0b1100;
+const SM23_RESTART: u32 = 0b1100 << 4;
+
 fn mov_x_ones() -> Instruction {
     Instruction {
         operands: InstructionOperands::MOV {
@@ -55,24 +134,32 @@ fn mov_x_ones() -> Instruction {
     }
 }
 
-#[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
-fn mov_isr_x() -> Instruction {
+fn jmp_to(address: u8) -> Instruction {
     Instruction {
-        operands: InstructionOperands::MOV {
-            destination: MovDestination::ISR,
-            op: MovOperation::None,
-            source: MovSource::X,
+        operands: InstructionOperands::JMP {
+            condition: JmpCondition::Always,
+            address,
         },
         delay: 0,
         side_set: None,
     }
 }
 
-#[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
-fn push_noblock() -> Instruction {
+fn set_pins_low() -> Instruction {
     Instruction {
-        operands: InstructionOperands::PUSH {
-            if_full: false,
+        operands: InstructionOperands::SET {
+            destination: SetDestination::PINS,
+            data: 0,
+        },
+        delay: 0,
+        side_set: None,
+    }
+}
+
+fn pull_noblock() -> Instruction {
+    Instruction {
+        operands: InstructionOperands::PULL {
+            if_empty: false,
             block: false,
         },
         delay: 0,
@@ -80,16 +167,20 @@ fn push_noblock() -> Instruction {
     }
 }
 
-/// Dual-pin PPS driver (GPIO29 + GPIO24).
+/// Dual-pin free-running PPS driver (GPIO29 + GPIO24).
 pub struct PpsOut {
-    sm_pps: StateMachine<(PIO1, SM0), Running>,
-    sm_led: StateMachine<(PIO1, SM1), Running>,
+    sm_pps: StateMachine<(PIO1, SM0), Stopped>,
+    sm_led: StateMachine<(PIO1, SM1), Stopped>,
     tx_pps: Tx<(PIO1, SM0)>,
     tx_led: Tx<(PIO1, SM1)>,
-    /// TAI second of the armed edge (None = none pending).
-    armed_tai_sec: Option<u32>,
-    /// CYCCNT when in-flight delay+pulse is fully complete.
-    busy_until_cyccnt: Option<u32>,
+    pps_offset: u8,
+    running: bool,
+    /// CYCCNT of the current/upcoming rising edge (`edge_tai_sec`).
+    edge_cyccnt: u32,
+    /// TAI second of `edge_cyccnt`.
+    edge_tai_sec: u32,
+    /// Hardware period (cycles) queued into TX0/TX1 for `edge_tai_sec -> +1`.
+    pending_period: Option<u32>,
     oe_on: bool,
     n_armed: u32,
     /// Consecutive failed arm attempts (diagnostic).
@@ -97,33 +188,50 @@ pub struct PpsOut {
 }
 
 impl PpsOut {
-    /// Install the output program on SM0 (PPS) and SM1 (LED), and the input
-    /// capture program on SM2. Output pins must already be `FunctionPio1`.
-    /// GPIO26 stays an SIO input.
+    /// Install the free-running output program on SM0 (PPS) and SM1 (LED), and
+    /// the dual-interleaved zero-drift capture program on SM2 + SM3. Output pins
+    /// must already be `FunctionPio1`. GPIO26 stays an SIO input.
     pub fn new(
         mut pio: PIO<PIO1>,
         sm0: UninitStateMachine<(PIO1, SM0)>,
         sm1: UninitStateMachine<(PIO1, SM1)>,
         sm2: UninitStateMachine<(PIO1, SM2)>,
+        sm3: UninitStateMachine<(PIO1, SM3)>,
+        ch_even: Channel<CH1>,
+        ch_odd: Channel<CH2>,
     ) -> (Self, PpsIn) {
         use pio_proc::pio_asm;
 
+        // Free-running 1 PPS generator (14 instructions).
+        // Preload: high_count -> ISR, default_low -> X, first_delay -> Y.
+        // After the initial delay, `set pins, 1` fires on exact `clk_sys`
+        // periods of `PULSE_CYCLES + low_count + 4` cycles. When the TX FIFO is
+        // empty at `pull noblock`, PIO automatically copies X -> OSR so pulses
+        // never drop if Core 0 is delayed.
         let prog = pio_asm!(
+            "    pull block",
+            "    mov isr, osr",
+            "    pull block",
+            "    mov x, osr",
+            "    pull block",
+            "    mov y, osr",
+            "init_delay:",
+            "    jmp y-- init_delay",
             ".wrap_target",
-            "    pull block",
-            "    mov x, osr",
-            "delay:",
-            "    jmp x-- delay",
             "    set pins, 1",
-            "    pull block",
-            "    mov x, osr",
-            "high:",
-            "    jmp x-- high",
+            "    mov y, isr",
+            "high_loop:",
+            "    jmp y-- high_loop",
             "    set pins, 0",
+            "    pull noblock",
+            "    mov y, osr",
+            "low_loop:",
+            "    jmp y-- low_loop",
             ".wrap"
         );
 
-        let installed = pio.install(&prog.program).unwrap();
+        let installed = pio.install(&prog.program).expect("PIO1 PPS-out program");
+        let pps_offset = installed.offset();
         // SAFETY: same PIO block, same instruction memory; both SMs own the program
         // until we drop this struct (never uninstall while running).
         let installed_led = unsafe { installed.share() };
@@ -140,62 +248,112 @@ impl PpsOut {
             .build(sm1);
         sm_led.set_pindirs([(board::PIN_LED2, PinDir::Output)]);
 
-        let sm_pps = sm_pps.start();
-        let sm_led = sm_led.start();
-
-        // Free-running down-counter. Every steady path is 2 cycles and
-        // decrements X once. On the rising edge, `mov`/`push` insert two
-        // cycles with no decrement (fixed bias, absorbed in the station offset).
+        // Zero-drift 2-cycle rising-edge counter (11 instructions), run on SM2
+        // (starting at +0 `nop`) and SM3 (starting at +1 `wait_low`), enabled
+        // on the same `clk_sys` cycle:
         //
-        // `jmp x--` always decrements, including from 0, and the branch is
-        // not taken when X was 0. That fall-through happens once per 2^32
-        // counts (~57 s). Each one is followed by `jmp reload` so it cannot
-        // land on the snapshot and push a false edge. The reload writes
-        // 0xFFFF_FFFF, which is the value the decrement already wrapped to.
+        // Every path takes 2 `clk_sys` cycles per X decrement:
+        //   - wait_low loop:  jmp x-- (1, -1) + jmp pin (1, wrap)        = 2 cyc, -1
+        //   - trigger path:   mov (1) + push (1) + 2×jmp x-- (2, -2)     = 4 cyc, -2
+        //   - wait_hi loop:   jmp x-- (1, -1) + jmp pin (1)              = 2 cyc, -1
+        //   - falling edge:   jmp x-- (1, -1) + jmp wait_low (1)         = 2 cyc, -1
+        //   - X==0 wrap:      `jmp x-- next_label` decrements 0->0xFFFF_FFFF
+        //                     and falls through to `next_label` (0 extra cyc).
         //
-        // No `.side_set`: exec'd sample instructions share this encoding.
+        // SM3 samples `jmp pin` on odd cycles (1, 3, 5, ...), SM2 on even cycles
+        // (2, 4, 6, ...). For every rising edge, `u3 - u2` is 0 or 1, and
+        // `c_pio = 2 * u2 + (u3 - u2)` is a 1-`clk_sys`-cycle 32-bit counter
+        // locked 1:1 to Core 0's `CYCCNT` forever.
         let cap = pio_asm!(
+            "    nop",
             ".wrap_target",
-            "low:",
-            "    jmp pin, rise",
-            "    jmp x-- low",
-            "    jmp reload",
-            "rise:",
-            "    mov isr, x",
+            "wait_low:",
+            "    jmp x-- dec_low",
+            "dec_low:",
+            "    jmp pin trigger",
+            ".wrap",
+            "trigger:",
+            "    mov isr, ~x",
             "    push noblock",
-            "high:",
-            "    jmp pin, high_dec",
-            "    jmp x-- low",
-            "    jmp reload",
-            "high_dec:",
-            "    jmp x-- high",
-            "    jmp reload",
-            "reload:",
-            "    mov x, ~null",
-            "    jmp low",
-            ".wrap"
+            "    jmp x-- dec_t1",
+            "dec_t1:",
+            "    jmp x-- wait_hi",
+            "wait_hi:",
+            "    jmp x-- dec_hi",
+            "dec_hi:",
+            "    jmp pin wait_hi",
+            "    jmp x-- dec_fall",
+            "dec_fall:",
+            "    jmp wait_low"
         );
         let cap_installed = pio.install(&cap.program).expect("PIO1 PPS-in program");
-        // set_count 0: this SM never drives pins (ADC and PPS out own theirs).
-        let (mut sm_cap, rx, _tx) = PIOBuilder::from_installed_program(cap_installed)
+        let cap_offset = cap_installed.offset();
+        // SAFETY: same PIO block; SM2 and SM3 share the read-only program forever.
+        let cap_installed_odd = unsafe { cap_installed.share() };
+
+        let (mut sm_even, rx_even, _tx_even) = PIOBuilder::from_installed_program(cap_installed)
             .jmp_pin(board::PIN_SYNC_IN)
             .set_pins(0, 0)
             .clock_divisor_fixed_point(1, 0)
             .build(sm2);
-        // Load X before start. INSTR executes while the SM is stopped, and
-        // the PC stays on `low` (build already jumped there).
-        sm_cap.exec_instruction(mov_x_ones());
-        let sm_cap = sm_cap.start();
-        let pps_in = PpsIn { sm: sm_cap, rx };
+        let (mut sm_odd, rx_odd, _tx_odd) = PIOBuilder::from_installed_program(cap_installed_odd)
+            .jmp_pin(board::PIN_SYNC_IN)
+            .set_pins(0, 0)
+            .clock_divisor_fixed_point(1, 0)
+            .build(sm3);
 
-        // Idle low on both pins.
+        // Prepare both capture SMs while stopped: X = 0xFFFF_FFFF, SM2 at +0
+        // (`nop`), SM3 at +1 (`wait_low`), then enable both atomically from RAM
+        // right after reading Core 0's CYCCNT.
+        unsafe {
+            core::ptr::write_volatile(PIO1_CTRL_CLR, SM23_ENABLE);
+            core::ptr::write_volatile(PIO1_CTRL_SET, SM23_RESTART);
+        }
+        sm_even.exec_instruction(mov_x_ones());
+        sm_odd.exec_instruction(mov_x_ones());
+        sm_even.exec_instruction(jmp_to(cap_offset));
+        sm_odd.exec_instruction(jmp_to(cap_offset + 1));
+
+        // Arm endless write-ring DMA on CH1 (RXF2) and CH2 (RXF3) before starting SM2/SM3.
+        let even_base = core::ptr::addr_of!(CAP_RING_EVEN) as u32;
+        let odd_base = core::ptr::addr_of!(CAP_RING_ODD) as u32;
+        unsafe {
+            start_cap_dma(1, PIO1_RXF2_ADDR, even_base, TREQ_SEL_A::PIO1_RX2);
+            start_cap_dma(2, PIO1_RXF3_ADDR, odd_base, TREQ_SEL_A::PIO1_RX3);
+        }
+
+        let cyccnt_base = cortex_m::interrupt::free(|_| unsafe { start_cap_ram() });
+
+        let pps_in = PpsIn {
+            _sm_even: sm_even,
+            _sm_odd: sm_odd,
+            _rx_even: rx_even,
+            _rx_odd: rx_odd,
+            _ch_even: ch_even,
+            _ch_odd: ch_odd,
+            even_base,
+            odd_base,
+            rd_even: 0,
+            rd_odd: 0,
+            ring_max: 0,
+            cyccnt_base,
+            pending_even: None,
+            pending_odd: None,
+            n_even: 0,
+            n_odd: 0,
+            n_skew: 0,
+        };
+
         let mut s = Self {
             sm_pps,
             sm_led,
             tx_pps,
             tx_led,
-            armed_tai_sec: None,
-            busy_until_cyccnt: None,
+            pps_offset,
+            running: false,
+            edge_cyccnt: 0,
+            edge_tai_sec: 0,
+            pending_period: None,
             oe_on: false,
             n_armed: 0,
             n_skip: 0,
@@ -213,27 +371,23 @@ impl PpsOut {
         self.oe_on
     }
 
-    fn is_busy(&self, cyccnt: u32) -> bool {
-        match self.busy_until_cyccnt {
-            None => false,
-            Some(until) => {
-                let remain = until.wrapping_sub(cyccnt);
-                remain > 0 && remain < (3 * SYS_HZ as u32)
-            }
-        }
-    }
-
-    /// Restart both SMs and drive pins low (1-cycle high is skipped → set 0).
+    /// Stop SM0 and SM1, flush their TX FIFOs, drive both pins low, and reset
+    /// their PCs to the top of the output program. Does not touch SM2/SM3.
     fn force_idle_low(&mut self) {
-        self.sm_pps.restart();
-        self.sm_led.restart();
-        // delay=2, pulse=1 → brief high then low, settles low.
-        let _ = self.tx_pps.write(2);
-        let _ = self.tx_pps.write(1);
-        let _ = self.tx_led.write(2);
-        let _ = self.tx_led.write(1);
-        self.busy_until_cyccnt = None;
-        self.armed_tai_sec = None;
+        unsafe {
+            core::ptr::write_volatile(PIO1_CTRL_CLR, SM01_ENABLE);
+            core::ptr::write_volatile(PIO1_CTRL_SET, SM01_RESTART);
+        }
+        for _ in 0..4 {
+            self.sm_pps.exec_instruction(pull_noblock());
+            self.sm_led.exec_instruction(pull_noblock());
+        }
+        self.sm_pps.exec_instruction(set_pins_low());
+        self.sm_led.exec_instruction(set_pins_low());
+        self.sm_pps.exec_instruction(jmp_to(self.pps_offset));
+        self.sm_led.exec_instruction(jmp_to(self.pps_offset));
+        self.running = false;
+        self.pending_period = None;
     }
 
     /// Drop in-flight schedule after a timebase discontinuity (epoch snap).
@@ -241,141 +395,161 @@ impl PpsOut {
         self.force_idle_low();
     }
 
-    /// Both TX FIFOs empty (each SM is parked on `pull block`).
+    /// Both output TX FIFOs empty.
     fn fifos_empty(&self) -> bool {
         let fstat = unsafe { core::ptr::read_volatile(PIO1_FSTAT) };
         fstat & (0b11 << 24) == (0b11 << 24)
     }
 
-    #[allow(dead_code)]
-    fn write_pair(&mut self, delay: u32, pulse: u32) -> bool {
-        // Both FIFOs must accept both words or we risk desync.
-        if self.tx_pps.is_full() || self.tx_led.is_full() {
-            return false;
-        }
-        if !self.tx_pps.write(delay) {
-            return false;
-        }
-        if !self.tx_led.write(delay) {
-            // Best effort: SM0 has delay only — push short pulse to free SM0.
-            let _ = self.tx_pps.write(1);
-            return false;
-        }
-        if !self.tx_pps.write(pulse) {
-            let _ = self.tx_led.write(1);
-            return false;
-        }
-        if !self.tx_led.write(pulse) {
-            // SM0 has full pair; SM1 missing pulse — short pulse for LED.
-            let _ = self.tx_led.write(1);
-            return false;
-        }
-        true
-    }
-
-    /// Arm the next second edge when idle. Returns `Some(utc_sec)` on success.
+    /// Start or feed the free-running 1 PPS output. Returns `Some(utc_sec)` when
+    /// the initial edge is launched or a trimmed next-second period is queued.
     pub fn try_schedule(
         &mut self,
         tb: &Timebase,
         cyccnt: u32,
         buf_oe: &mut impl embedded_hal::digital::OutputPin,
     ) -> Option<u32> {
-        if self.is_busy(cyccnt) {
-            self.n_skip = self.n_skip.wrapping_add(1);
-            return None;
+        if !self.running {
+            let (delay0, next0) = tb.cycles_to_next_second();
+            let cps = tb.cycles_per_second().max(1);
+            let (delay, target_sec) = if delay0 < MIN_DELAY_CYCLES {
+                (delay0.saturating_add(cps), next0.wrapping_add(1))
+            } else {
+                (delay0, next0)
+            };
+            if delay < MIN_DELAY_CYCLES || delay > u32::MAX as u64 {
+                self.n_skip = self.n_skip.wrapping_add(1);
+                return None;
+            }
+
+            self.force_idle_low();
+            // Preload constant pulse length and nominal 1 s fallback low count
+            // while both SMs are stopped.
+            let _ = self.tx_pps.write(HIGH_COUNT);
+            let _ = self.tx_led.write(HIGH_COUNT);
+            let _ = self.tx_pps.write(DEFAULT_LOW_COUNT);
+            let _ = self.tx_led.write(DEFAULT_LOW_COUNT);
+
+            let target = cyccnt.wrapping_add(delay as u32);
+            let armed = cortex_m::interrupt::free(|_| unsafe {
+                arm_pps_start_ram(target, MIN_DELAY_CYCLES as u32 / 2)
+            });
+            let Some(now) = armed else {
+                self.force_idle_low();
+                self.n_skip = self.n_skip.wrapping_add(1);
+                return None;
+            };
+            record_arm_latency(now.wrapping_sub(cyccnt));
+
+            self.running = true;
+            self.edge_cyccnt = target;
+            self.edge_tai_sec = target_sec;
+            self.pending_period = None;
+            self.n_armed = self.n_armed.wrapping_add(1);
+            self.n_skip = 0;
+
+            // J2's MCP1416 has no output-enable. This pin is GPI_DRV: low selects
+            // the 50 Ω input buffer (U10 gate 1). High selects the Hi-Z buffer
+            // (U10 gate 2). `AT+PPSHIZ=1` makes set_low keep the Hi-Z buffer.
+            if !self.oe_on {
+                let _ = buf_oe.set_low();
+                self.oe_on = true;
+            }
+
+            return Some(target_sec.saturating_sub(TAI_UTC_OFFSET_S.unsigned_abs()));
         }
 
-        let (delay0, next0) = tb.cycles_to_next_second();
-        let cps = tb.cycles_per_second().max(1);
-
-        if let Some(armed) = self.armed_tai_sec {
-            let behind = next0.wrapping_sub(armed);
-            if behind > 1 && behind < (u32::MAX / 2) {
-                self.armed_tai_sec = None;
+        // Advance through any edges whose falling-edge `pull noblock` has
+        // definitely already executed.
+        let mut advanced = 0u32;
+        loop {
+            let pull_at = self.edge_cyccnt.wrapping_add(PULSE_CYCLES);
+            let since_pull = cyccnt.wrapping_sub(pull_at) as i32;
+            if since_pull < PULL_GUARD_CYCLES as i32 {
+                break;
+            }
+            let period = self.pending_period.take().unwrap_or(SYS_HZ as u32);
+            self.edge_cyccnt = self.edge_cyccnt.wrapping_add(period);
+            self.edge_tai_sec = self.edge_tai_sec.wrapping_add(1);
+            self.n_armed = self.n_armed.wrapping_add(1);
+            advanced += 1;
+            if advanced > 6 {
+                // Core 0 stalled long enough to risk a signed CYCCNT wrap at 300 MHz.
+                self.invalidate();
+                return None;
             }
         }
 
-        let (delay, target_sec) = if delay0 < MIN_DELAY_CYCLES {
-            (delay0.saturating_add(cps), next0.wrapping_add(1))
-        } else {
-            (delay0, next0)
-        };
-
-        if self.armed_tai_sec == Some(target_sec) {
+        if self.pending_period.is_some() {
             return None;
         }
 
-        if delay < MIN_DELAY_CYCLES || delay > u32::MAX as u64 {
-            self.n_skip = self.n_skip.wrapping_add(1);
+        let pull_at = self.edge_cyccnt.wrapping_add(PULSE_CYCLES);
+        let until_pull = pull_at.wrapping_sub(cyccnt) as i32;
+        if until_pull < PULL_GUARD_CYCLES as i32 || until_pull > QUEUE_WINDOW_CYCLES as i32 {
             return None;
         }
-
-        // `delay` counts from `cyccnt`, read by the caller before the timebase
-        // sync, the 128-bit divide above and these checks, all flash code with
-        // interrupts on. Writing it as-is put the edge late by however long
-        // that took. Pass the edge as an absolute CYCCNT instead and let a
-        // RAM-resident routine turn it into a delay at the FIFO write.
         if !self.fifos_empty() {
             self.n_skip = self.n_skip.wrapping_add(1);
             return None;
         }
-        let target = cyccnt.wrapping_add(delay as u32);
-        let armed = cortex_m::interrupt::free(|_| unsafe {
-            arm_pps_ram(target, PULSE_CYCLES, MIN_DELAY_CYCLES as u32 / 2)
-        });
-        let Some(now) = armed else {
-            self.n_skip = self.n_skip.wrapping_add(1);
+
+        let target_sec = self.edge_tai_sec.wrapping_add(1);
+        let Some(cycles_from_now) = tb.cycles_to_tai_sec(target_sec) else {
+            self.invalidate();
             return None;
         };
-        record_arm_latency(now.wrapping_sub(cyccnt));
-
-        let total = delay
-            .saturating_add(PULSE_CYCLES as u64)
-            .saturating_add(ARM_COOLDOWN_CYCLES);
-        self.busy_until_cyccnt = Some(cyccnt.wrapping_add(total.min(u32::MAX as u64) as u32));
-        self.armed_tai_sec = Some(target_sec);
-        self.n_armed = self.n_armed.wrapping_add(1);
-        self.n_skip = 0;
-
-        // J2's MCP1416 has no output-enable. This pin is GPI_DRV: low selects
-        // the 50 Ω input buffer (U10 gate 1). High selects the Hi-Z buffer
-        // (U10 gate 2). `AT+PPSHIZ=1` makes set_low keep the Hi-Z buffer.
-        if !self.oe_on {
-            let _ = buf_oe.set_low();
-            self.oe_on = true;
+        let target_next = cyccnt.wrapping_add(cycles_from_now);
+        let period = target_next.wrapping_sub(self.edge_cyccnt);
+        if period < MIN_PERIOD_CYCLES || period > MAX_PERIOD_CYCLES {
+            self.invalidate();
+            return None;
         }
+
+        let low_count = period - PULSE_CYCLES - 4;
+        unsafe {
+            core::ptr::write_volatile(PIO1_TXF0, low_count);
+            core::ptr::write_volatile(PIO1_TXF1, low_count);
+        }
+        self.pending_period = Some(period);
+        self.n_skip = 0;
 
         Some(target_sec.saturating_sub(TAI_UTC_OFFSET_S.unsigned_abs()))
     }
 }
 
-const PIO1_FSTAT: *const u32 = 0x5030_0004 as *const u32;
-const PIO1_TXF0: *mut u32 = 0x5030_0010 as *mut u32;
-const PIO1_TXF1: *mut u32 = 0x5030_0014 as *mut u32;
-
-/// Read CYCCNT and write the PPS (SM0) and LED (SM1) delay and pulse words,
-/// with the delay measured from that read. `None` (nothing written) if the
-/// edge is closer than `min_cycles` or already past. RAM-resident; calls
-/// nothing. The SM picks up the word a fixed few cycles after the write.
+/// Read CYCCNT and atomically enable SM2 + SM3 in one store so both capture
+/// counters start on the exact same `clk_sys` cycle with a known `CYCCNT` origin.
 #[cfg_attr(not(feature = "psram-tables"), link_section = ".data.ramfunc")]
 #[cfg_attr(feature = "psram-tables", link_section = ".sram_text")]
 #[inline(never)]
-unsafe fn arm_pps_ram(target: u32, pulse: u32, min_cycles: u32) -> Option<u32> {
+unsafe extern "C" fn start_cap_ram() -> u32 {
+    let c0 = core::ptr::read_volatile(0xE000_1004 as *const u32);
+    core::ptr::write_volatile(PIO1_CTRL_SET, SM23_ENABLE);
+    c0
+}
+
+/// Read CYCCNT, push the initial delay word to SM0 and SM1, and atomically
+/// enable both SMs. RAM-resident; calls nothing. After this initial launch,
+/// SM0/SM1 free-run in hardware without further CPU-timing dependence.
+#[cfg_attr(not(feature = "psram-tables"), link_section = ".data.ramfunc")]
+#[cfg_attr(feature = "psram-tables", link_section = ".sram_text")]
+#[inline(never)]
+unsafe fn arm_pps_start_ram(target: u32, min_cycles: u32) -> Option<u32> {
     let now = core::ptr::read_volatile(0xE000_1004 as *const u32);
     let d = target.wrapping_sub(now);
     if d < min_cycles || d > 0x8000_0000 {
         return None;
     }
-    core::ptr::write_volatile(PIO1_TXF0, d);
-    core::ptr::write_volatile(PIO1_TXF1, d);
-    core::ptr::write_volatile(PIO1_TXF0, pulse);
-    core::ptr::write_volatile(PIO1_TXF1, pulse);
+    // 6 setup instructions + (init_delay + 1) = d cycles before `set pins, 1`.
+    let init_delay = d.saturating_sub(7);
+    core::ptr::write_volatile(PIO1_TXF0, init_delay);
+    core::ptr::write_volatile(PIO1_TXF1, init_delay);
+    core::ptr::write_volatile(PIO1_CTRL_SET, SM01_ENABLE);
     Some(now)
 }
 
-/// Last [`ARM_LAT_N`] arm latencies in sysclk cycles: CYCCNT at the FIFO
-/// write minus the CYCCNT the delay was computed from. That is how late
-/// each edge would have been with the old write. Core 0 only.
+/// Last [`ARM_LAT_N`] initial-arm latencies in sysclk cycles (Core 0 only).
 const ARM_LAT_N: usize = 64;
 static mut ARM_LAT: [u32; ARM_LAT_N] = [0; ARM_LAT_N];
 static mut ARM_LAT_IDX: usize = 0;
@@ -390,7 +564,7 @@ fn record_arm_latency(c: u32) {
     }
 }
 
-/// `(min, median, max, n)` of the recorded arm latencies, in sysclk cycles.
+/// `(min, median, max, n)` of recorded initial-arm latencies, in sysclk cycles.
 #[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
 pub fn arm_latency_stats() -> Option<(u32, u32, u32, usize)> {
     let mut v = [0u32; ARM_LAT_N];
@@ -405,155 +579,139 @@ pub fn arm_latency_stats() -> Option<(u32, u32, u32, usize)> {
     Some((v[0], v[n / 2], v[n - 1], n))
 }
 
-/// PIO1 SM2 `INSTR` (PIO1 base 0x5030_0000, SMx_INSTR = 0x0d8 + 0x18 * x).
-/// The SM's `ADDR` register is the word before it.
-const PIO1_SM2_INSTR: *mut u32 = 0x5030_0108 as *mut u32;
-/// `mov isr, x` and `push noblock`, as [`mov_isr_x`] / [`push_noblock`] encode.
-const MOV_ISR_X: u16 = 0xa0c1;
-const PUSH_NOBLOCK: u16 = 0x8000;
-
-/// Read CYCCNT, then issue `mov` and `push` to the state machine, with no
-/// flash fetch in between. Returns the CYCCNT read. RAM-resident; it calls
-/// nothing.
-#[cfg_attr(not(feature = "psram-tables"), link_section = ".data.ramfunc")]
-#[cfg_attr(feature = "psram-tables", link_section = ".sram_text")]
-#[inline(never)]
-unsafe extern "C" fn sample_x_ram(instr: *mut u32, mov: u32, push: u32) -> u32 {
-    let c0 = core::ptr::read_volatile(0xE000_1004 as *const u32);
-    core::ptr::write_volatile(instr, mov);
-    // Device read as a fence: the `mov` has executed before the `push`.
-    let _ = core::ptr::read_volatile(instr.sub(1));
-    core::ptr::write_volatile(instr, push);
-    let _ = core::ptr::read_volatile(instr.sub(1));
-    c0
-}
-
-/// GPIO26 rising-edge latch (PIO1 SM2). The counter runs from boot. `AT+PPSDIFF`
-/// only decides whether main reads the FIFO.
+/// Dual-interleaved GPIO26 rising-edge latch (PIO1 SM2 + SM3 + DMA CH1/CH2).
 ///
-/// Resolution is 2 sysclk cycles. Correlating X with CYCCNT stalls the SM for
-/// two instructions and skips about one decrement. That error is a few cycles,
-/// fixed for the edge being stamped, and does not accumulate: the next edge
-/// and the next sample are both on the post-stall counter. Do not sample on
-/// the empty-FIFO path — that would stall the counter on every poll.
+/// Resolution is 1 `clk_sys` cycle (6.67 ns at 150 MHz, 3.33 ns at 300 MHz),
+/// locked 1:1 to Core 0 `CYCCNT`. Each SM feeds a 128-word endless DMA ring
+/// (127 unread entries max).
 #[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
 pub struct PpsIn {
-    sm: StateMachine<(PIO1, SM2), Running>,
-    rx: Rx<(PIO1, SM2)>,
+    _sm_even: StateMachine<(PIO1, SM2), Stopped>,
+    _sm_odd: StateMachine<(PIO1, SM3), Stopped>,
+    _rx_even: Rx<(PIO1, SM2)>,
+    _rx_odd: Rx<(PIO1, SM3)>,
+    _ch_even: Channel<CH1>,
+    _ch_odd: Channel<CH2>,
+    even_base: u32,
+    odd_base: u32,
+    rd_even: usize,
+    rd_odd: usize,
+    ring_max: u16,
+    cyccnt_base: u32,
+    pending_even: Option<u32>,
+    pending_odd: Option<u32>,
+    n_even: u32,
+    n_odd: u32,
+    n_skew: u32,
 }
 
 #[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
 impl PpsIn {
-    /// Drop latched words. Call when arming PPSDIFF so a stale push is not
-    /// the first edge.
-    pub fn drain(&mut self) {
-        for _ in 0..8 {
-            if self.rx.read().is_none() {
-                break;
-            }
+    #[inline]
+    fn read_even(&mut self) -> Option<u32> {
+        let wr = cap_dma_wr_idx(1, self.even_base);
+        let avail = wr.wrapping_sub(self.rd_even) & CAP_RING_MASK;
+        if avail == 0 {
+            return None;
         }
+        if (avail as u16) > self.ring_max {
+            self.ring_max = avail as u16;
+        }
+        fence(Ordering::Acquire);
+        let word = unsafe { core::ptr::read_volatile(&(*core::ptr::addr_of!(CAP_RING_EVEN)).0[self.rd_even]) };
+        self.rd_even = (self.rd_even + 1) & CAP_RING_MASK;
+        Some(word)
     }
 
-    /// Oldest latched X, if the RX FIFO has one. One word per call so a
-    /// 1 Hz edge queued behind a bounce is not thrown away.
-    pub fn pop(&mut self) -> Option<u32> {
-        self.rx.read()
+    #[inline]
+    fn read_odd(&mut self) -> Option<u32> {
+        let wr = cap_dma_wr_idx(2, self.odd_base);
+        let avail = wr.wrapping_sub(self.rd_odd) & CAP_RING_MASK;
+        if avail == 0 {
+            return None;
+        }
+        if (avail as u16) > self.ring_max {
+            self.ring_max = avail as u16;
+        }
+        fence(Ordering::Acquire);
+        let word = unsafe { core::ptr::read_volatile(&(*core::ptr::addr_of!(CAP_RING_ODD)).0[self.rd_odd]) };
+        self.rd_odd = (self.rd_odd + 1) & CAP_RING_MASK;
+        Some(word)
     }
 
-    /// One (CYCCNT, X) pair taken as close together as the method allows.
+    /// Drop latched words from both DMA rings by snapping read indices to the
+    /// current DMA write pointers. Call when arming PPSDIFF so stale edges are
+    /// ignored.
+    pub fn drain(&mut self) {
+        self.pending_even = None;
+        self.pending_odd = None;
+        self.rd_even = cap_dma_wr_idx(1, self.even_base);
+        self.rd_odd = cap_dma_wr_idx(2, self.odd_base);
+        self.ring_max = 0;
+    }
+
+    /// Pop the oldest paired rising edge as a Core 0 `CYCCNT` timestamp.
     ///
-    /// `ram = true` reads CYCCNT and issues the `mov isr, x` from a
-    /// RAM-resident routine, so no flash fetch can land between the two.
-    /// `ram = false` goes through the HAL and is kept for `AT+PPSJIT?`: running from
-    /// flash, an XIP miss between the CYCCNT read and the `mov` (about 0.7 µs) makes
-    /// the edge look early.
-    fn sample(&mut self, ram: bool) -> Option<(u32, u32)> {
-        let c0 = if ram {
-            unsafe { sample_x_ram(PIO1_SM2_INSTR, MOV_ISR_X as u32, PUSH_NOBLOCK as u32) }
-        } else {
-            let c0 = crate::timebase::cyccnt();
-            // A non-stalling INSTR write completes before the CPU continues.
-            // The address read is a device-memory fence so the `mov` is in
-            // the ISR before the `push` is issued.
-            self.sm.exec_instruction(mov_isr_x());
-            let _ = self.sm.instruction_address();
-            self.sm.exec_instruction(push_noblock());
-            let _ = self.sm.instruction_address();
-            c0
-        };
-        for _ in 0..32 {
-            if let Some(w) = self.rx.read() {
-                return Some((c0, w));
+    /// SM3 checks the pin on odd cycles and SM2 on even cycles, so a clean edge
+    /// yields `u3 - u2 ∈ {0, 1}`. If a 1-cycle glitch or mid-edge drain leaves
+    /// an orphan in one ring, the older word is discarded to re-align pairing.
+    pub fn pop_edge_cyccnt(&mut self) -> Option<u32> {
+        for _ in 0..8 {
+            if self.pending_even.is_none() {
+                self.pending_even = self.read_even();
+            }
+            if self.pending_odd.is_none() {
+                self.pending_odd = self.read_odd();
+            }
+            // If one SM just latched the edge, the partner is 1 clk_sys cycle
+            // (+ DMA bus beat) behind — spin briefly so we pair on this call.
+            if self.pending_even.is_some() != self.pending_odd.is_some() {
+                for _ in 0..16 {
+                    if self.pending_even.is_none() {
+                        self.pending_even = self.read_even();
+                    }
+                    if self.pending_odd.is_none() {
+                        self.pending_odd = self.read_odd();
+                    }
+                    if self.pending_even.is_some() && self.pending_odd.is_some() {
+                        break;
+                    }
+                }
+            }
+            let (Some(u2), Some(u3)) = (self.pending_even, self.pending_odd) else {
+                return None;
+            };
+            let d = u3.wrapping_sub(u2) as i32;
+            if d == 0 || d == 1 {
+                self.pending_even = None;
+                self.pending_odd = None;
+                if d == 0 {
+                    self.n_even = self.n_even.wrapping_add(1);
+                } else {
+                    self.n_odd = self.n_odd.wrapping_add(1);
+                }
+                let c_pio = u2.wrapping_mul(2).wrapping_add(d as u32);
+                return Some(self.cyccnt_base.wrapping_add(c_pio));
+            } else if d < 0 {
+                // `u3` is older than `u2` (orphan in odd ring).
+                self.pending_odd = None;
+                self.n_skew = self.n_skew.wrapping_add(1);
+            } else {
+                // `u2` is older than `u3` (orphan in even ring).
+                self.pending_even = None;
+                self.n_skew = self.n_skew.wrapping_add(1);
             }
         }
         None
     }
 
-    /// `AT+PPSJIT?`: spread of the CYCCNT-to-X correlation, in sysclk cycles.
-    ///
-    /// Takes `n` samples with the XIP cache evicted before each one (as it is
-    /// when the real once-a-second sample runs) and returns
-    /// `(min, median, max)` of the change in `c0 + 2*x` from one sample to
-    /// the next. A perfect correlation gives one constant (the few cycles
-    /// each sample stalls the counter); the spread is the stamp error.
-    /// Each sample perturbs the edge counter by about one count.
-    pub fn correlation_jitter(&mut self, ram: bool, n: usize) -> Option<(i32, i32, i32)> {
-        let mut d = [0i32; 64];
-        let n = n.min(d.len());
-        let mut prev: Option<u32> = None;
-        let mut k = 0usize;
-        for _ in 0..=n {
-            // Touch 32 KiB of flash, one read per 8-byte cache line.
-            let mut a = 0x1000_0000usize;
-            while a < 0x1000_8000 {
-                let _ = unsafe { core::ptr::read_volatile(a as *const u8) };
-                a += 8;
-            }
-            let v = critical_section::with(|_| {
-                while self.rx.read().is_some() {}
-                self.sample(ram)
-            })?;
-            let key = v.0.wrapping_add(v.1.wrapping_mul(2));
-            if let Some(p) = prev {
-                if k < n {
-                    d[k] = key.wrapping_sub(p) as i32;
-                    k += 1;
-                }
-            }
-            prev = Some(key);
-        }
-        let d = &mut d[..k];
-        if d.is_empty() {
-            return None;
-        }
-        d.sort_unstable();
-        Some((d[0], d[d.len() / 2], d[d.len() - 1]))
+    /// `(n_even, n_odd, n_skew)` edge-pairing diagnostics for `AT+PPSJIT?`.
+    pub fn pairing_stats(&self) -> (u32, u32, u32) {
+        (self.n_even, self.n_odd, self.n_skew)
     }
 
-    /// CYCCNT at the pin sample that produced `x_edge`.
-    ///
-    /// X decreases with time, so `x_edge - x_now` is the number of 2-cycle
-    /// counts since the snapshot. The rise path spends two extra cycles
-    /// without a decrement; that constant sits in the station offset.
-    pub fn edge_cyccnt(&mut self, x_edge: u32) -> Option<u32> {
-        critical_section::with(|_| {
-            // Words already queued are bounces (or a second edge if main
-            // stalled for more than a second). They must not sit ahead of
-            // the sample push. Bounded so a noisy pin cannot spin here.
-            for _ in 0..8 {
-                if self.rx.read().is_none() {
-                    break;
-                }
-            }
-            let (c0, x_now) = self.sample(true)?;
-            // A rise in this window queues behind the sample. Drop it.
-            let _ = self.rx.read();
-            let counts = x_edge.wrapping_sub(x_now);
-            if counts > MAX_EDGE_COUNTS {
-                return None;
-            }
-            let cycles = counts.wrapping_mul(2);
-            Some(c0.wrapping_sub(cycles))
-        })
+    /// Peak unread depth observed in either 128-word DMA ring since last drain.
+    pub fn ring_max(&self) -> u16 {
+        self.ring_max
     }
 }

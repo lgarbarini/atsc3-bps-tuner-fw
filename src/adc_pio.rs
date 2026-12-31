@@ -186,6 +186,17 @@ impl AdcCapture {
     /// RAM-resident routine reads CYCCNT and enables the sampler with interrupts
     /// off, so no XIP miss or IRQ can separate the stamp from sample 0.
     pub fn capture_stamped(&mut self, buf: &'static mut [u32]) -> (&'static mut [u32], u32) {
+        self.capture_stamped_while(buf, || {})
+    }
+
+    /// Same as [`Self::capture_stamped`], polling `on_wait` while the DMA
+    /// transfer is in flight.
+    #[cfg_attr(not(feature = "bps-track"), allow(dead_code))]
+    pub fn capture_stamped_while(
+        &mut self,
+        buf: &'static mut [u32],
+        mut on_wait: impl FnMut(),
+    ) -> (&'static mut [u32], u32) {
         let ch = self.ch.take().unwrap();
         let rx = self.rx.take().unwrap();
         let flushed = sampler_stop_flush(self.samp_offset);
@@ -194,6 +205,9 @@ impl AdcCapture {
         let cyc = cortex_m::interrupt::free(|_| unsafe {
             sampler_go_ram(PIO0_CTRL_SET, SAMP_ENABLE)
         });
+        while !transfer.is_done() {
+            on_wait();
+        }
         let (ch, rx, buf) = transfer.wait();
         let _ = sampler_stop_flush(self.samp_offset);
         self.ch = Some(ch);

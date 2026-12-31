@@ -260,36 +260,46 @@ unsafe extern "C" fn spin_ram(until: u32, flag: *const u8, want: u32) -> u32 {
 }
 
 /// Spin in RAM until `deadline`, stepping out once a millisecond (while more
-/// than 2 ms remain) to service USB. With `l1_flag`, also return early
-/// (`true`) when a finished L1 decode is waiting and at least
+/// than 2 ms remain) to service USB and run `on_tick(now_us)`. With `l1_flag`,
+/// also return early (`true`) when a finished L1 decode is waiting and at least
 /// [`L1_PICKUP_MIN_US`] remain.
 #[cfg(feature = "bps-track")]
-fn wait_ram(timer: &hal::Timer<hal::timer::CopyableTimer0>, deadline: u64, l1_flag: bool) -> bool {
+fn wait_ram(
+    timer: &hal::Timer<hal::timer::CopyableTimer0>,
+    deadline: u64,
+    l1_flag: bool,
+    mut on_tick: impl FnMut(u64),
+) -> bool {
     loop {
         let now = timer.get_counter().ticks();
         if now >= deadline {
             return false;
         }
         let remain = deadline - now;
-        // Last stretch before a capture: no USB, and no early L1 pickup.
+        // Last stretch before a capture: no USB, no PPS drain, and no early L1 pickup.
         let chunk_end = if remain > 2_000 { now + 1_000 } else { deadline };
         let watch = l1_flag && remain > L1_PICKUP_MIN_US;
         let flag = if watch { l1_ipc::state_ptr() } else { core::ptr::null() };
         if unsafe { spin_ram(chunk_end as u32, flag, l1_ipc::ST_RESULT_READY as u32) } == 1 {
             return true;
         }
-        #[cfg(feature = "usb-cdc")]
         if remain > 2_000 {
+            #[cfg(feature = "usb-cdc")]
             usb_io::service();
+            on_tick(timer.get_counter().ticks());
         }
     }
 }
 
 /// Idle wait until next bootstrap capture (`deadline_us`, TIMER0).
-/// USB only when ≥2 ms remain — never steal the capture window.
+/// USB + `on_tick` only when ≥2 ms remain — never steal the capture window.
 #[cfg(feature = "bps-track")]
-fn wait_until_us(timer: &hal::Timer<hal::timer::CopyableTimer0>, deadline: u64) {
-    let _ = wait_ram(timer, deadline, false);
+fn wait_until_us(
+    timer: &hal::Timer<hal::timer::CopyableTimer0>,
+    deadline: u64,
+    on_tick: impl FnMut(u64),
+) {
+    let _ = wait_ram(timer, deadline, false, on_tick);
 }
 
 /// True when T_air is known and we have a few quality L1s (holdover allowed).
@@ -781,9 +791,9 @@ fn handle_at<P: OutputPin>(
             usb_io::respond_ok_with(body.as_str());
             AtEffect::None
         }
-        AtAction::SetPpsDiff(en) => {
-            if en {
-                pps_diff.enable(sync_in, buf_oe, pps_in);
+        AtAction::SetPpsDiff(hz) => {
+            if hz > 0 {
+                pps_diff.enable(hz, sync_in, buf_oe, pps_in);
                 usb_io::respond_ok();
                 // Always print (not gated by AT+LOG) so bring-up is visible.
                 {
@@ -792,7 +802,7 @@ fn handle_at<P: OutputPin>(
                     let _ = core::fmt::Write::write_fmt(
                         &mut s,
                         format_args!(
-                            "AT+PPSDIFF=1 J3→GPIO26 {buf} pio=1 inte={} pin={}",
+                            "AT+PPSDIFF={hz} J3→GPIO26 {buf} pio=1 inte={} pin={}",
                             pps_diff.inte_edge_high() as u8,
                             pps_diff.pin_hi,
                         ),
@@ -825,18 +835,25 @@ fn handle_at<P: OutputPin>(
             AtEffect::None
         }
         AtAction::QueryPpsJit => {
-            // (min, median, max) of the stamp correlation step in sysclk cycles, for the
-            // RAM routine and for the flash sequence.
-            let ram = pps_in.correlation_jitter(true, 64);
-            let fl = pps_in.correlation_jitter(false, 64);
+            // Dual-interleaved PPS-in pairing stats (even/odd 1-cycle phase hits,
+            // orphan skews, peak DMA ring depth), initial PPS-out arm latency,
+            // and ADC flush count.
+            let (n_even, n_odd, n_skew) = pps_in.pairing_stats();
+            let ring_max = pps_in.ring_max();
             let arm = pps_pio::arm_latency_stats();
             let flushed = unsafe { adc_pio::LAST_FLUSHED };
             let mut body: heapless::String<192> = heapless::String::new();
             let _ = core::fmt::Write::write_fmt(
                 &mut body,
                 format_args!(
-                    "+PPSJIT: ram={:?} flash={:?} out_arm={:?} cap_flushed={} cycles",
-                    ram, fl, arm, flushed
+                    "+PPSJIT: sys_hz={} in_pair=(even={},odd={},skew={}) ring_max={} out_arm={:?} cap_flushed={}",
+                    board::SYS_CLOCK_HZ,
+                    n_even,
+                    n_odd,
+                    n_skew,
+                    ring_max,
+                    arm,
+                    flushed
                 ),
             );
             usb_io::respond_ok_with(body.as_str());
@@ -930,9 +947,11 @@ fn handle_at<P: OutputPin>(
                 let _ = core::fmt::Write::write_fmt(
                     &mut body,
                     format_args!(
-                        "+PPSDIFF: 1,n={},last_ns={},mean_ns={},rms_ns={},drop={},noise={},isr={},soft={},pin={},irq_ok={},inte={},src={}",
+                        "+PPSDIFF: {},n={},last_ns={},last_ps={},mean_ns={},rms_ns={},drop={},noise={},isr={},soft={},pin={},irq_ok={},inte={},src={}",
+                        pps_diff.hz,
                         pps_diff.n,
                         pps_diff.last_diff_ns,
+                        pps_diff.last_diff_ps,
                         pps_diff.mean_ns(),
                         pps_diff.rms_ns(),
                         pps_diff.dropped(),
@@ -1043,7 +1062,7 @@ fn usb_idle_between<P: OutputPin>(
     rehunt
 }
 
-/// Drain one PIO-latched edge → timebase residual; log when enabled.
+/// Drain PIO-latched edges → timebase residual; log completed 1 Hz samples.
 #[cfg(all(feature = "bps-track", feature = "usb-cdc"))]
 fn service_pps_diff(
     pps_in: &mut pps_pio::PpsIn,
@@ -1052,16 +1071,26 @@ fn service_pps_diff(
     now_us: u64,
     buf_oe: &mut impl OutputPin,
 ) {
-    if let Some((diff_ns, tai, gap_ms)) = pps_diff.poll(tb, now_us, buf_oe, pps_in) {
-        let (sec, ns) = tai.to_sec_ns();
-        // Always emit on the CDC log when capture is on (user is debugging PPS in).
-        usb_io::log_fmt(format_args!(
-            "+PPSDIFF: ext-int_ns={diff_ns}, tai={sec}.{ns:09}, gap_ms={gap_ms}, src={}, pin={}",
-            pps_diff.last_src, pps_diff.pin_hi
-        ));
+    for _ in 0..2 {
+        let Some(s) = pps_diff.poll(tb, now_us, buf_oe, pps_in) else {
+            break;
+        };
+        let (sec, ns) = s.tai.to_sec_ns();
+        // Always emit on the CDC log when capture is on (user is measuring PPS in).
+        if s.edges > 1 {
+            usb_io::log_fmt(format_args!(
+                "+PPSDIFF: ext-int_ns={}, tai={sec}.{ns:09}, gap_ms={}, src={}, pin={}, ps={}, edges={}",
+                s.diff_ns, s.gap_ms, pps_diff.last_src, pps_diff.pin_hi, s.diff_ps, s.edges
+            ));
+        } else {
+            usb_io::log_fmt(format_args!(
+                "+PPSDIFF: ext-int_ns={}, tai={sec}.{ns:09}, gap_ms={}, src={}, pin={}, ps={}",
+                s.diff_ns, s.gap_ms, pps_diff.last_src, pps_diff.pin_hi, s.diff_ps
+            ));
+        }
         info!(
-            "PPSDIFF ext-int_ns={=i64} tai={=u32}.{=u32:09} gap_ms={=u32} src={=u8}",
-            diff_ns, sec, ns, gap_ms, pps_diff.last_src
+            "PPSDIFF ext-int_ns={=i64} ps={=i64} tai={=u32}.{=u32:09} gap_ms={=u32} src={=u8} edges={=u32}",
+            s.diff_ns, s.diff_ps, sec, ns, s.gap_ms, pps_diff.last_src, s.edges
         );
     }
 }
@@ -1539,8 +1568,12 @@ fn realign_dpll_next(dpll: &mut crate::dpll::FrameDpll, now_us: u64, margin_us: 
 /// track capture, takes the result, and can aim the next L1 capture at this
 /// same bootstrap. A poll once per frame cost up to a frame per cycle.
 #[cfg(feature = "bps-track")]
-fn wait_until_or_l1_result(timer: &hal::Timer<hal::timer::CopyableTimer0>, deadline: u64) -> bool {
-    wait_ram(timer, deadline, true)
+fn wait_until_or_l1_result(
+    timer: &hal::Timer<hal::timer::CopyableTimer0>,
+    deadline: u64,
+    on_tick: impl FnMut(u64),
+) -> bool {
+    wait_ram(timer, deadline, true, on_tick)
 }
 
 /// 24 MHz TCXO on XIN. `pll_sys` 150 MHz, `pll_usb` 48 MHz.
@@ -1607,9 +1640,10 @@ fn track_cfo(l1: &l1dec::L1Result) -> f32 {
 /// Watchdog scratch 0 while an overclocked boot has not yet proved itself.
 #[cfg(feature = "sysclk-300")]
 const OC_TRYING: u32 = 0x0C30_0A5A;
-/// POWMAN `VREG.VSEL`: 0.55 V + 50 mV per step. 11 = 1.10 V (reset), 13 = 1.20 V.
+/// POWMAN `VREG.VSEL`: 0.55 V + 50 mV per step. 11 = 1.10 V (reset),
+/// 14 = 1.25 V (within the RP2350's 1.30 V limit).
 #[cfg(feature = "sysclk-300")]
-const VREG_VSEL_1V20: u32 = 13;
+const VREG_VSEL_1V25: u32 = 14;
 
 /// Set the core regulator output. Same sequence as the SDK's
 /// `vreg_set_voltage`: unlock the regulator interface, wait for any update to
@@ -1650,10 +1684,12 @@ fn overclock_boot_ok(watchdog: &mut hal::Watchdog) {
 #[cfg(all(feature = "sysclk-300", feature = "psram-tables"))]
 compile_error!("sysclk-300 is not set up for psram-tables (QMI M1 timing is tuned at 150 MHz)");
 
-/// Double the flash window's clock divider, sample delay and minimum
-/// deselect so their absolute timing is unchanged when clk_sys doubles.
-/// The bootrom leaves `M0_TIMING` = 0x60007203 (CLKDIV 3, RXDELAY 2,
-/// MIN_DESELECT 7); this makes it 0x6000e406.
+/// Scale the flash window's clock divider, sample delay, minimum deselect, and
+/// CS setup/hold so their absolute timing stays within spec when clk_sys doubles
+/// (150 → 300 MHz). The bootrom leaves `M0_TIMING` = 0x60007203 (CLKDIV 3,
+/// RXDELAY 2, MIN_DESELECT 7, SELECT_HOLD 0, SELECT_SETUP 0); this writes
+/// 0x6280e406 (CLKDIV 6, RXDELAY 4, MIN_DESELECT 14, SELECT_HOLD 1 [2 cyc = 6.67 ns],
+/// SELECT_SETUP 1 [1.5 cyc = 5.0 ns ≥ W25Q128JV tSLCH]).
 ///
 /// Runs from RAM: the register must not change under an XIP fetch, and this
 /// function's own code would be one.
@@ -1668,13 +1704,15 @@ unsafe extern "C" fn qmi_m0_timing_for_2x_sysclk() {
         i += 1;
     }
     let t = core::ptr::read_volatile(M0_TIMING);
-    let clkdiv = (t & 0xff) * 2;
-    let rxdelay = ((t >> 8) & 0x7) * 2;
-    let min_desel = ((t >> 12) & 0x1f) * 2;
-    let keep = t & !(0xff | (0x7 << 8) | (0x1f << 12));
+    let clkdiv = ((t & 0xff) * 2).min(0xff);
+    let rxdelay = (((t >> 8) & 0x7) * 2).min(0x7);
+    let min_desel = (((t >> 12) & 0x1f) * 2).min(0x1f);
+    let sel_hold = ((((t >> 23) & 0x3) + 1) * 2 - 1).min(0x3);
+    let sel_setup = 1u32;
+    let keep = t & !(0xff | (0x7 << 8) | (0x1f << 12) | (0x3 << 23) | (0x1 << 25));
     core::ptr::write_volatile(
         M0_TIMING,
-        keep | (clkdiv & 0xff) | ((rxdelay & 0x7) << 8) | ((min_desel & 0x1f) << 12),
+        keep | clkdiv | (rxdelay << 8) | (min_desel << 12) | (sel_hold << 23) | (sel_setup << 25),
     );
     i = 0;
     while i < 256 {
@@ -1737,7 +1775,7 @@ fn init_fab2_clocks(
         watchdog.enable_tick_generation((board::XOSC_HZ / 1_000_000) as u16);
         // The HAL panics above 8.38 s (half the 24-bit load value).
         watchdog.start(fugit::MicrosDurationU32::secs(8));
-        unsafe { vreg_set_vsel(VREG_VSEL_1V20) };
+        unsafe { vreg_set_vsel(VREG_VSEL_1V25) };
     }
 
     let mut clocks = ClocksManager::new(clocks_dev);
@@ -2570,11 +2608,13 @@ fn main() -> ! {
         let mut sync_in = pins.gpio26.into_floating_input();
 
         // PIO1: SM0 → GPIO29 PPS (J2 via MCP1416), SM1 → GPIO24 D3 (same pulse),
-        // SM2 → GPIO26 rising-edge latch. GPIO19 is PSRAM CS. Do not claim it.
+        // SM2+SM3 → GPIO26 dual-interleaved rising-edge latch. GPIO19 is PSRAM CS. Do not claim it.
         let _pps_pin = pins.gpio29.into_function::<FunctionPio1>();
         let _led2_pps = led2.into_function::<FunctionPio1>();
-        let (pio1, sm0_pps, sm1_led, sm2_cap, _sm3) = pac.PIO1.split(&mut pac.RESETS);
-        let (mut pps, pps_in) = pps_pio::PpsOut::new(pio1, sm0_pps, sm1_led, sm2_cap);
+        let (pio1, sm0_pps, sm1_led, sm2_cap, sm3_cap) = pac.PIO1.split(&mut pac.RESETS);
+        let (mut pps, pps_in) = pps_pio::PpsOut::new(
+            pio1, sm0_pps, sm1_led, sm2_cap, sm3_cap, dma.ch1, dma.ch2,
+        );
         #[cfg(feature = "usb-cdc")]
         let mut pps_in = pps_in;
         #[cfg(not(feature = "usb-cdc"))]
@@ -2710,7 +2750,12 @@ fn main() -> ! {
                                 dpll.n_period
                             ));
                         }
-                        wait_until_us(&timer, start);
+                        wait_until_us(&timer, start, |now_us| {
+                            #[cfg(feature = "usb-cdc")]
+                            service_pps_diff(&mut pps_in, &mut pps_diff, &mut tb, now_us, &mut buf_oe);
+                            #[cfg(not(feature = "usb-cdc"))]
+                            let _ = now_us;
+                        });
                     }
                 }
             }
@@ -3287,6 +3332,11 @@ fn main() -> ! {
                             }
                         }
                     }
+                    #[cfg(feature = "usb-cdc")]
+                    {
+                        let now_us = timer.get_counter().ticks();
+                        service_pps_diff(&mut pps_in, &mut pps_diff, &mut tb, now_us, &mut buf_oe);
+                    }
                     let (phase_err, interval_ns, mut freq_ppb, accepted) = tb.discipline_l1(
                         tai,
                         t_stamp,
@@ -3598,7 +3648,18 @@ fn main() -> ! {
                             .wrapping_sub(L1_CAPTURE_LEAD_US);
                         let now = timer.get_counter().ticks();
                         if start > now.wrapping_add(100) {
-                            wait_until_us(&timer, start);
+                            wait_until_us(&timer, start, |now_us| {
+                                #[cfg(feature = "usb-cdc")]
+                                service_pps_diff(
+                                    &mut pps_in,
+                                    &mut pps_diff,
+                                    &mut tb,
+                                    now_us,
+                                    &mut buf_oe,
+                                );
+                                #[cfg(not(feature = "usb-cdc"))]
+                                let _ = now_us;
+                            });
                         }
                     }
                     match plp_cap::capture(&mut adc, cap, off, want_words as usize) {
@@ -3655,11 +3716,39 @@ fn main() -> ! {
                                 .wrapping_sub(L1_CAPTURE_LEAD_US);
                             let now = timer.get_counter().ticks();
                             if start > now.wrapping_add(100) {
-                                wait_until_us(&timer, start);
+                                wait_until_us(&timer, start, |now_us| {
+                                    #[cfg(feature = "usb-cdc")]
+                                    service_pps_diff(
+                                        &mut pps_in,
+                                        &mut pps_diff,
+                                        &mut tb,
+                                        now_us,
+                                        &mut buf_oe,
+                                    );
+                                    #[cfg(not(feature = "usb-cdc"))]
+                                    let _ = now_us;
+                                });
                             }
                         }
                         let t_cap0 = timer.get_counter().ticks();
-                        let (l1cap, cyc_cap) = adc.capture_stamped(l1cap);
+                        #[cfg(feature = "usb-cdc")]
+                        let mut last_cap_pps_us = t_cap0;
+                        let (l1cap, cyc_cap) = adc.capture_stamped_while(l1cap, || {
+                            #[cfg(feature = "usb-cdc")]
+                            if pps_diff.hz > 1 {
+                                let now_us = timer.get_counter().ticks();
+                                if now_us.wrapping_sub(last_cap_pps_us) >= 1_000 {
+                                    last_cap_pps_us = now_us;
+                                    service_pps_diff(
+                                        &mut pps_in,
+                                        &mut pps_diff,
+                                        &mut tb,
+                                        now_us,
+                                        &mut buf_oe,
+                                    );
+                                }
+                            }
+                        });
                         let t_cap_tb = tb.stamp_at_cyccnt(cyc_cap);
                         let s = detect::adc_stats(l1cap);
                         // Clipped IF destroys L1 soft bits — lower immediately
@@ -3689,6 +3778,11 @@ fn main() -> ! {
                                 detect::detect_bootstrap_words_locked(l1cap)
                             }
                         };
+                        #[cfg(feature = "usb-cdc")]
+                        if pps_diff.hz > 1 {
+                            let now_us = timer.get_counter().ticks();
+                            service_pps_diff(&mut pps_in, &mut pps_diff, &mut tb, now_us, &mut buf_oe);
+                        }
                         l1_try = l1_try.wrapping_add(1);
                         #[cfg(feature = "usb-cdc")]
                         if det.detected {
@@ -3948,13 +4042,35 @@ fn main() -> ! {
                 if start > now.wrapping_add(100) {
                     // Idle until next bootstrap; USB only early in the wait.
                     if l1_pending {
-                        if wait_until_or_l1_result(&timer, start) {
+                        if wait_until_or_l1_result(&timer, start, |now_us| {
+                            #[cfg(feature = "usb-cdc")]
+                            service_pps_diff(
+                                &mut pps_in,
+                                &mut pps_diff,
+                                &mut tb,
+                                now_us,
+                                &mut buf_oe,
+                            );
+                            #[cfg(not(feature = "usb-cdc"))]
+                            let _ = now_us;
+                        }) {
                             // Decode done: take it now and let the L1 campaign
                             // have this bootstrap.
                             continue;
                         }
                     } else {
-                        wait_until_us(&timer, start);
+                        wait_until_us(&timer, start, |now_us| {
+                            #[cfg(feature = "usb-cdc")]
+                            service_pps_diff(
+                                &mut pps_in,
+                                &mut pps_diff,
+                                &mut tb,
+                                now_us,
+                                &mut buf_oe,
+                            );
+                            #[cfg(not(feature = "usb-cdc"))]
+                            let _ = now_us;
+                        });
                     }
                 } else if now.wrapping_sub(start) > 100_000 && !l1_pending {
                     // >100 ms late (missed a whole frame slot) → re-acquire.
@@ -4047,7 +4163,18 @@ fn main() -> ! {
                         let now = timer.get_counter().ticks();
                         if let Some(start) = dpll.learning_capture_start_after(now) {
                             if start > now.wrapping_add(100) {
-                                wait_until_us(&timer, start);
+                                wait_until_us(&timer, start, |now_us| {
+                                    #[cfg(feature = "usb-cdc")]
+                                    service_pps_diff(
+                                        &mut pps_in,
+                                        &mut pps_diff,
+                                        &mut tb,
+                                        now_us,
+                                        &mut buf_oe,
+                                    );
+                                    #[cfg(not(feature = "usb-cdc"))]
+                                    let _ = now_us;
+                                });
                             }
                         }
                     }

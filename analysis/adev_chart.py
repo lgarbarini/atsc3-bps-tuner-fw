@@ -166,7 +166,7 @@ def trace_from_log(path: Path, label: str | None) -> Series:
         taus=np.array(taus, dtype=float),
         adev=np.array(devs),
         color=TRACE_COLOR,
-        notes="Ref = LBE-1421 GPSDO PPS",
+        notes="Ref = LBE-1421 GPSDO",
         instrument="BPSTuner PPSDIFF",
         width=2.4,
         band=(np.array(lo), np.array(hi)),
@@ -329,7 +329,8 @@ def main() -> None:
                     help="drop references matching this substring (e.g. pair, floor); repeatable")
     ap.add_argument("--l1", action="append", default=[], metavar="LOG:CH",
                     help="trace from L1 phase_us on channel CH (runs without PPSDIFF); repeatable")
-    ap.add_argument("--label", help="legend name for the (first) log trace")
+    ap.add_argument("--label", action="append", default=[],
+                    help="legend name for each log trace (repeatable)")
     ap.add_argument("--list", action="store_true", help="list references and exit")
     ap.add_argument("-o", "--out", type=Path, default=HERE / "out" / "adev_chart")
     ap.add_argument("--format", default="svg,png", help="comma list: svg,png,pdf")
@@ -347,12 +348,16 @@ def main() -> None:
     pats = [args.refs] if args.refs else args.ref
     series: list[Series] = []
     for k, log in enumerate(args.logs):
-        s = trace_from_log(log, args.label if k == 0 else None)
+        lbl = args.label[k] if k < len(args.label) else None
+        s = trace_from_log(log, lbl)
         if k:
             s.color = REF_COLORS[-1 - k]
+            s.width = 1.9
+            s.style = "--" if k == 2 else "-."
         series.append(s)
     for k, spec in enumerate(args.l1):
-        s = trace_from_l1(spec, args.label if k == 0 and not args.logs else None)
+        lbl = args.label[len(args.logs) + k] if len(args.logs) + k < len(args.label) else None
+        s = trace_from_l1(spec, lbl)
         if series:
             s.color = REF_COLORS[-1 - len(series)]
         series.append(s)

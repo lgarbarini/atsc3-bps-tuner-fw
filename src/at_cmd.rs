@@ -92,8 +92,9 @@ pub enum AtAction {
     ClearPs,
     /// `AT+PS?`
     QueryPs,
-    /// `AT+PPSDIFF=0|1` — external 1PPS (J3) vs internal TAI second.
-    SetPpsDiff(bool),
+    /// `AT+PPSDIFF=0|1|<hz>` — external 1PPS (1) or multi-Hz square wave
+    /// (`2..=10000` Hz, dividing 1e12 ps) on J3 vs internal TAI timebase.
+    SetPpsDiff(u32),
     /// `AT+PPSDIFF?`
     QueryPpsDiff,
     /// `AT+PPSHIZ=1` holds the J3 Hi-Z input buffer. `0` lets PPS / PPSDIFF
@@ -258,8 +259,10 @@ pub fn parse(line: &str) -> AtAction {
     }
     if let Some(rest) = strip_prefix_ci(line, "AT+PPSDIFF=") {
         return match parse_u32(rest.trim()) {
-            Some(0) => AtAction::SetPpsDiff(false),
-            Some(1) => AtAction::SetPpsDiff(true),
+            Some(0) => AtAction::SetPpsDiff(0),
+            Some(hz) if (1..=10_000).contains(&hz) && (1_000_000_000_000u64 % hz as u64 == 0) => {
+                AtAction::SetPpsDiff(hz)
+            }
             _ => AtAction::Error,
         };
     }

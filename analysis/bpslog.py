@@ -17,7 +17,7 @@ EARTH_R = 6_371_008.8  # m, mean radius
 @dataclass
 class Pps:
     tai: float
-    diff_ns: int
+    diff_ns: float
     gap_ms: int
 
 
@@ -52,6 +52,7 @@ def parse_pps(path: Path) -> list[Pps]:
     rx = re.compile(
         r"ext-int_ns=(-?\d+), tai=(\d+)\.(\d+), gap_ms=(\d+)"
     )
+    ps_rx = re.compile(r"\bps=(-?\d+)")
     out: list[Pps] = []
     with path.open(errors="replace") as fh:
         for line in fh:
@@ -61,7 +62,9 @@ def parse_pps(path: Path) -> list[Pps]:
             if not m:
                 continue
             ns = int(m.group(3).ljust(9, "0")[:9])
-            out.append(Pps(int(m.group(2)) + ns / 1e9, int(m.group(1)), int(m.group(4))))
+            pm = ps_rx.search(line)
+            diff_ns = int(pm.group(1)) / 1000.0 if pm else float(int(m.group(1)))
+            out.append(Pps(int(m.group(2)) + ns / 1e9, diff_ns, int(m.group(4))))
     return out
 
 
@@ -108,7 +111,7 @@ def edge_stats(samples: list[Pps]) -> dict:
     }
 
 
-def oadev_ppb(ys: list[int], tau: int) -> float | None:
+def oadev_ppb(ys: list[float], tau: int) -> float | None:
     """Overlapping Allan deviation of a 1 Hz phase series, in ppb."""
     n = len(ys)
     if n < 2 * tau + 2:
