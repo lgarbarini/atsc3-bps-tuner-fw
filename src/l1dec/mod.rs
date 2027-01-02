@@ -16,7 +16,7 @@ mod parse;
 mod tables_ldpc;
 mod tables_ldpc6;
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 #[cfg(feature = "usb-cdc")]
 use core::sync::atomic::{fence, AtomicU32};
 
@@ -418,11 +418,20 @@ fn resolve_mode(
 static mut L1B_CACHE: Option<(u8, L1Basic)> = None;
 /// Set by Core 0 on retune / re-hunt; Core 1 drops the cache at the next job.
 static L1B_CACHE_DROP: AtomicBool = AtomicBool::new(false);
+/// Preamble structure cached as single-symbol (`preamble_num_symbols == 0`),
+/// or `0xFF` if unknown or multi-symbol.
+static L1B_SINGLE_PREAMBLE_PS: AtomicU8 = AtomicU8::new(0xFF);
 
 /// Forget the cached L1-Basic (new station). Any core.
 #[allow(dead_code)]
 pub fn invalidate_l1b_cache() {
     L1B_CACHE_DROP.store(true, Ordering::Release);
+    L1B_SINGLE_PREAMBLE_PS.store(0xFF, Ordering::Release);
+}
+
+/// True when the last good L1-Basic for `ps` confirmed a single-symbol preamble.
+pub fn single_preamble_for(ps: u8) -> bool {
+    ps < 160 && L1B_SINGLE_PREAMBLE_PS.load(Ordering::Acquire) == ps
 }
 
 /// Take the cached L1-Basic for `ps`. The slot is left empty: only a good
@@ -432,6 +441,7 @@ fn take_l1b_cache(ps: u8) -> Option<L1Basic> {
     if L1B_CACHE_DROP.swap(false, Ordering::AcqRel) {
         *slot = None;
     }
+    L1B_SINGLE_PREAMBLE_PS.store(0xFF, Ordering::Release);
     match slot.take() {
         Some((p, l1b)) if p == ps => Some(l1b),
         _ => None,
@@ -440,6 +450,12 @@ fn take_l1b_cache(ps: u8) -> Option<L1Basic> {
 
 fn store_l1b_cache(ps: u8, l1b: L1Basic) {
     unsafe { *core::ptr::addr_of_mut!(L1B_CACHE) = Some((ps, l1b)) };
+    let tag = if l1b.preamble_num_symbols == 0 {
+        ps
+    } else {
+        0xFF
+    };
+    L1B_SINGLE_PREAMBLE_PS.store(tag, Ordering::Release);
 }
 
 #[cfg(feature = "usb-cdc")]

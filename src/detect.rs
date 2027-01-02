@@ -151,24 +151,36 @@ impl AdcStats {
 }
 
 pub fn adc_stats(words: &[u32]) -> AdcStats {
+    adc_stats_strided(words, 1)
+}
+
+/// Strided ADC health stats over `words`; inspects all 4 packed bytes of every
+/// `stride`-th word.
+pub fn adc_stats_strided(words: &[u32], stride: usize) -> AdcStats {
+    let step = stride.max(1);
     let mut min = 255u8;
     let mut max = 0u8;
     let mut sum = 0u64;
     let mut n = 0u32;
     let mut n_rail = 0u32;
-    crate::adc_pio::for_each_sample(words, |s| {
-        if s < min {
-            min = s;
+    let mut idx = 0usize;
+    while idx < words.len() {
+        let b = words[idx].to_le_bytes();
+        for s in b {
+            if s < min {
+                min = s;
+            }
+            if s > max {
+                max = s;
+            }
+            if s == 0 || s == 255 {
+                n_rail += 1;
+            }
+            sum += s as u64;
         }
-        if s > max {
-            max = s;
-        }
-        if s == 0 || s == 255 {
-            n_rail += 1;
-        }
-        sum += s as u64;
-        n += 1;
-    });
+        n += 4;
+        idx += step;
+    }
     let mean_x256 = if n > 0 {
         ((sum * 256) / n as u64) as u32
     } else {
@@ -243,11 +255,11 @@ pub fn detect_bootstrap(x: &[Complex32]) -> Detection {
     detect_bootstrap_with(|i| x[i], x.len(), false)
 }
 
-/// Same detector, mixing ADC DMA words on the fly — no large `Complex32` scratch
-/// (81920 complex samples would not fit next to the capture buffer in 512 KiB).
+/// Same detector, mixing ADC DMA words on the fly with `i32` sliding sums
+/// (no `Complex32` scratch buffer).
 #[cfg(feature = "bps-track")]
 pub fn detect_bootstrap_words(words: &[u32]) -> Detection {
-    detect_bootstrap_with(|i| mix_word(words[i]), words.len(), false)
+    detect_bootstrap_words_bands(words, &[(0, usize::MAX)], false, false)
 }
 
 /// [`detect_bootstrap_words`] for a capture scheduled on a locked frame grid:
@@ -256,17 +268,167 @@ pub fn detect_bootstrap_words(words: &[u32]) -> Detection {
 /// the false-pair risk of a cold hunt does not apply.
 #[cfg(feature = "bps-track")]
 pub fn detect_bootstrap_words_locked(words: &[u32]) -> Detection {
-    detect_bootstrap_with(|i| mix_word(words[i]), words.len(), true)
+    detect_bootstrap_words_bands(words, &[(0, usize::MAX)], true, false)
 }
 
-/// Core CP delay-and-correlate. `sample(i)` returns the complex sample at index `i`.
-fn detect_bootstrap_with<F>(sample: F, n: usize, wide: bool) -> Detection
-where
-    F: Fn(usize) -> Complex32,
-{
+/// Two-band locked L1 bootstrap detector over `peak_est ± half_win` and
+/// `peak_est + SYM01_SPACING ± (half_win + SPACING_TOL_STRONG)`. Skips
+/// `sqrt`/div below metric `0.20` (< `PAIR_MIN_METRIC / 2`). Callers fall back
+/// to [`detect_bootstrap_words_locked`] on miss.
+#[cfg(feature = "bps-track")]
+pub fn detect_bootstrap_words_l1_fast(
+    words: &[u32],
+    peak_est: usize,
+    half_win: usize,
+) -> Detection {
+    let b0_lo = peak_est.saturating_sub(half_win);
+    let b0_hi = peak_est.saturating_add(half_win);
+    let p1 = peak_est.saturating_add(SYM01_SPACING);
+    let hw1 = half_win.saturating_add(SPACING_TOL_STRONG);
+    let b1_lo = p1.saturating_sub(hw1);
+    let b1_hi = p1.saturating_add(hw1);
+    let mut d = if b1_lo <= b0_hi + 1 {
+        detect_bootstrap_words_bands(words, &[(b0_lo, b1_hi)], true, true)
+    } else {
+        detect_bootstrap_words_bands(words, &[(b0_lo, b0_hi), (b1_lo, b1_hi)], true, true)
+    };
+    // Reject a peak pinned near either band edge (e.g. cold schedule drift) so
+    // the caller falls back to the wider prefix with full LEAD_LOOKBACK room.
+    if d.detected && (d.peak_index < b0_lo + LEAD_LOOKBACK || d.peak_index + 16 > b0_hi) {
+        d.detected = false;
+    }
+    d
+}
+
+/// One packed ADC word → integer `(I, Q)` after Fs/4 mix + sum-4.
+/// `MIDSCALE` (128) cancels identically in both differences (`I, Q ∈ [-255, 255]`).
+#[cfg(feature = "bps-track")]
+#[inline(always)]
+fn mix_word_i32(word: u32) -> (i32, i32) {
+    let b = word.to_le_bytes();
+    (b[0] as i32 - b[2] as i32, b[3] as i32 - b[1] as i32)
+}
+
+/// Exact integer sliding-window CP delay-and-correlate over one or more lag
+/// bands `[(k_lo, k_hi), ...]` (inclusive).
+///
+/// Sum bounds for `L = 488` and `I, Q ∈ [-255, 255]`:
+/// `|p_re|, |p_im| ≤ 488 × 2 × 255² = 63.5M < 2²⁶` and
+/// `e_sum ≤ 488 × 4 × 255² = 126.9M < 2²⁷` (fits in `i32`).
+#[cfg(feature = "bps-track")]
+fn detect_bootstrap_words_bands(
+    words: &[u32],
+    bands: &[(usize, usize)],
+    wide: bool,
+    fast_thresh: bool,
+) -> Detection {
+    let n = words.len();
     let d = BOOTSTRAP_DELAY;
     let l = CORR_WINDOW;
-    let empty = Detection {
+    if n < d + l + 1 {
+        return empty_detection(n);
+    }
+
+    let max_k = n - d - l;
+    let mut best_metric = 0.0f32;
+    let mut best_index = 0usize;
+    let mut sum_metric = 0.0f32;
+    let mut n_metric = 0u32;
+    let mut candidates: HVec<(usize, f32, usize), MAX_PEAKS> = HVec::new();
+
+    for &(k_lo, k_hi) in bands {
+        if k_lo > max_k {
+            continue;
+        }
+        let start = k_lo;
+        let end = k_hi.min(max_k);
+        if start > end {
+            continue;
+        }
+
+        let mut p_re = 0i32;
+        let mut p_im = 0i32;
+        let mut e_sum = 0i32;
+        for m in start..(start + l) {
+            let (ai, aq) = mix_word_i32(words[m]);
+            let (bi, bq) = mix_word_i32(words[m + d]);
+            p_re += ai * bi + aq * bq;
+            p_im += ai * bq - aq * bi;
+            e_sum += ai * ai + aq * aq + bi * bi + bq * bq;
+        }
+
+        let mut prev_m = 0.0f32;
+        let mut prev2_m = 0.0f32;
+        let mut prev_k = start;
+        let mut hist = [0.0f32; LEAD_RING];
+
+        for k in start..=end {
+            let metric = if e_sum > 0 {
+                let pr = p_re as f32;
+                let pi = p_im as f32;
+                let es = e_sum as f32;
+                let p2 = pr * pr + pi * pi;
+                // Metric < 0.20 ⇔ 4·p2 < 0.04·es² ⇔ 100·p2 < es².
+                if fast_thresh && 100.0 * p2 < es * es {
+                    0.0
+                } else {
+                    hw_sqrtf(p2) / (0.5 * es)
+                }
+            } else {
+                0.0
+            };
+            hist[k % LEAD_RING] = metric;
+            sum_metric += metric;
+            n_metric += 1;
+            if metric > best_metric {
+                best_metric = metric;
+                best_index = k;
+            }
+
+            if k > start {
+                let m_mid = prev_m;
+                let k_mid = prev_k;
+                if m_mid >= DETECT_THRESHOLD && m_mid >= prev2_m && m_mid >= metric {
+                    let lead = leading_edge_from(&hist, k_mid, m_mid, start);
+                    push_peak_nms(&mut candidates, k_mid, m_mid, lead, PEAK_GUARD);
+                }
+            }
+            prev2_m = prev_m;
+            prev_m = metric;
+            prev_k = k;
+
+            if k == end {
+                if prev_m >= DETECT_THRESHOLD && prev_m >= prev2_m {
+                    let lead = leading_edge_from(&hist, prev_k, prev_m, start);
+                    push_peak_nms(&mut candidates, prev_k, prev_m, lead, PEAK_GUARD);
+                }
+                break;
+            }
+
+            let (dai, daq) = mix_word_i32(words[k]);
+            let (dbi, dbq) = mix_word_i32(words[k + d]);
+            let (aai, aaq) = mix_word_i32(words[k + l]);
+            let (abi, abq) = mix_word_i32(words[k + l + d]);
+            p_re += (aai * abi + aaq * abq) - (dai * dbi + daq * dbq);
+            p_im += (aai * abq - aaq * abi) - (dai * dbq - daq * dbi);
+            e_sum += (aai * aai + aaq * aaq + abi * abi + abq * abq)
+                - (dai * dai + daq * daq + dbi * dbi + dbq * dbq);
+        }
+    }
+
+    finish_detection(
+        n,
+        wide,
+        best_metric,
+        best_index,
+        sum_metric,
+        n_metric,
+        &candidates,
+    )
+}
+
+fn empty_detection(n: usize) -> Detection {
+    Detection {
         peak_metric: 0.0,
         peak_index: 0,
         stamp_index: 0,
@@ -279,9 +441,19 @@ where
         alt_index: 0,
         alt_metric: 0.0,
         n,
-    };
+    }
+}
+
+/// Core CP delay-and-correlate. `sample(i)` returns the complex sample at index `i`.
+#[allow(dead_code)]
+fn detect_bootstrap_with<F>(sample: F, n: usize, wide: bool) -> Detection
+where
+    F: Fn(usize) -> Complex32,
+{
+    let d = BOOTSTRAP_DELAY;
+    let l = CORR_WINDOW;
     if n < d + l + 1 {
-        return empty;
+        return empty_detection(n);
     }
 
     let last = n - d - l;
@@ -326,7 +498,7 @@ where
             let m_mid = prev_m;
             let k_mid = prev_k;
             if m_mid >= DETECT_THRESHOLD && m_mid >= prev2_m && m_mid >= metric {
-                let lead = leading_edge(&hist, k_mid, m_mid);
+                let lead = leading_edge_from(&hist, k_mid, m_mid, 0);
                 push_peak_nms(&mut candidates, k_mid, m_mid, lead, PEAK_GUARD);
             }
         }
@@ -336,7 +508,7 @@ where
 
         if k == last {
             if prev_m >= DETECT_THRESHOLD && prev_m >= prev2_m {
-                let lead = leading_edge(&hist, prev_k, prev_m);
+                let lead = leading_edge_from(&hist, prev_k, prev_m, 0);
                 push_peak_nms(&mut candidates, prev_k, prev_m, lead, PEAK_GUARD);
             }
             break;
@@ -350,6 +522,27 @@ where
         e_sum -= drop_a.norm_sqr() + drop_b.norm_sqr();
         e_sum += add_a.norm_sqr() + add_b.norm_sqr();
     }
+
+    finish_detection(
+        n,
+        wide,
+        best_metric,
+        best_index,
+        sum_metric,
+        n_metric,
+        &candidates,
+    )
+}
+
+fn finish_detection(
+    n: usize,
+    wide: bool,
+    best_metric: f32,
+    best_index: usize,
+    sum_metric: f32,
+    n_metric: u32,
+    candidates: &HVec<(usize, f32, usize), MAX_PEAKS>,
+) -> Detection {
 
     let mean_metric = if n_metric > 0 {
         sum_metric / n_metric as f32
@@ -444,11 +637,16 @@ where
 }
 
 /// Walk back from the integer argmax while the metric stays at least half
-/// the peak. Caps at [`LEAD_LOOKBACK`] samples.
-fn leading_edge(hist: &[f32; LEAD_RING], k_peak: usize, m_peak: f32) -> usize {
+/// the peak. Caps at [`LEAD_LOOKBACK`] samples and never crosses `k_min`.
+fn leading_edge_from(
+    hist: &[f32; LEAD_RING],
+    k_peak: usize,
+    m_peak: f32,
+    k_min: usize,
+) -> usize {
     let thresh = m_peak * 0.5;
     let mut lead = k_peak;
-    let max_step = LEAD_LOOKBACK.min(k_peak);
+    let max_step = LEAD_LOOKBACK.min(k_peak.saturating_sub(k_min));
     for step in 1..=max_step {
         let idx = k_peak - step;
         if hist[idx % LEAD_RING] < thresh {

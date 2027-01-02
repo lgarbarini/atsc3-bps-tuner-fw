@@ -158,15 +158,27 @@ const L1_RETRY_BACKOFF_US: u64 = 1_500_000;
 /// A finished decode is picked up mid-wait only this long before the slot:
 /// result handling and logging have to finish before the L1 capture starts.
 #[cfg(feature = "bps-track")]
-const L1_PICKUP_MIN_US: u64 = 8_000;
+const L1_PICKUP_MIN_US: u64 = 3_000;
 /// Slack between "now" and an L1 capture start for [`realign_dpll_next`].
+/// Must stay strictly below `L1_PICKUP_MIN_US` minus result-handling time (~1 ms)
+/// so an early wakeup never drops the frame it woke up to catch.
 #[cfg(feature = "bps-track")]
-const L1_REALIGN_MARGIN_US: u64 = 3_000;
+const L1_REALIGN_MARGIN_US: u64 = 1_000;
 /// The bootstrap sits ~9.4k samples into an L1 capture (1.5 ms lead) and its
 /// partner 3.6k later. Detect on this prefix first: the full 92k pass took
 /// ~160 ms with Core 1 idle.
 #[cfg(feature = "bps-track")]
 const L1_DETECT_PREFIX: usize = 20_480;
+/// Expected locked L1 symbol-0 CP argmax (`L1_CAPTURE_LEAD_US = 1.5 ms`) and
+/// `±120 µs` search half-window (`7800..9300`).
+#[cfg(feature = "bps-track")]
+const L1_DETECT_PEAK_EST: usize = 8_550;
+#[cfg(feature = "bps-track")]
+const L1_DETECT_HALF_WIN: usize = 750;
+/// DMA capture length (words) for confirmed single-symbol preambles
+/// (`p0 ≤ 9.7k` + bootstrap + GI search + 32K/GI4864 symbol ≤ `58k` words).
+#[cfg(feature = "bps-track")]
+const L1_CAP_SINGLE_WORDS: usize = 60_000;
 /// No good L1 for this long → HoldoverL1. Only after acquisition complete.
 #[cfg(feature = "bps-track")]
 const L1_HOLDOVER_US: u64 = 60_000_000;
@@ -1699,9 +1711,6 @@ fn overclock_boot_ok(watchdog: &mut hal::Watchdog) {
     watchdog.disable();
     watchdog.write_scratch(hal::watchdog::ScratchRegister::Scratch0, 0);
 }
-
-#[cfg(all(feature = "sysclk-300", feature = "psram-tables"))]
-compile_error!("sysclk-300 is not set up for psram-tables (QMI M1 timing is tuned at 150 MHz)");
 
 /// Scale the flash window's clock divider, sample delay, minimum deselect, and
 /// CS setup/hold so their absolute timing stays within spec when clk_sys doubles
@@ -3749,10 +3758,20 @@ fn main() -> ! {
                                 });
                             }
                         }
+                        // Trim capture to L1_CAP_SINGLE_WORDS when L1-Basic confirms a single-symbol preamble.
+                        #[cfg(feature = "usb-cdc")]
+                        let ps_hint_cap = at_st.ps_hint.or(ps_auto.locked).unwrap_or(0xFF);
+                        #[cfg(not(feature = "usb-cdc"))]
+                        let ps_hint_cap = ps_auto.locked.unwrap_or(0xFF);
+                        let cap_words = if n_l1_ok > 0 && l1dec::single_preamble_for(ps_hint_cap) {
+                            L1_CAP_SINGLE_WORDS.min(l1cap.len())
+                        } else {
+                            l1cap.len()
+                        };
                         let t_cap0 = timer.get_counter().ticks();
                         #[cfg(feature = "usb-cdc")]
                         let mut last_cap_pps_us = t_cap0;
-                        let (l1cap, cyc_cap) = adc.capture_stamped_while(l1cap, || {
+                        let (l1cap, cyc_cap) = adc.capture_stamped_while(&mut l1cap[..cap_words], || {
                             #[cfg(feature = "usb-cdc")]
                             if pps_diff.hz > 1 {
                                 let now_us = timer.get_counter().ticks();
@@ -3769,7 +3788,7 @@ fn main() -> ! {
                             }
                         });
                         let t_cap_tb = tb.stamp_at_cyccnt(cyc_cap);
-                        let s = detect::adc_stats(l1cap);
+                        let s = detect::adc_stats_strided(l1cap, 8);
                         // Clipped IF destroys L1 soft bits — lower immediately
                         // (no cooldown) and skip this try. Raise is track-only.
                         if let Some((next, _)) = lif_amp_step(&s, lif_amp, false) {
@@ -3787,14 +3806,24 @@ fn main() -> ! {
                             realign_dpll_now(&mut dpll, timer.get_counter().ticks());
                             continue;
                         }
-                        // Prefix first; the full buffer only if the bootstrap
-                        // is not where the schedule put it.
+                        // Two-band search first; widen to prefix, then full buffer on miss.
                         let det = {
-                            let d = detect::detect_bootstrap_words_locked(&l1cap[..L1_DETECT_PREFIX]);
+                            let d = detect::detect_bootstrap_words_l1_fast(
+                                l1cap,
+                                L1_DETECT_PEAK_EST,
+                                L1_DETECT_HALF_WIN,
+                            );
                             if d.detected {
                                 d
                             } else {
-                                detect::detect_bootstrap_words_locked(l1cap)
+                                let d2 = detect::detect_bootstrap_words_locked(
+                                    &l1cap[..L1_DETECT_PREFIX],
+                                );
+                                if d2.detected {
+                                    d2
+                                } else {
+                                    detect::detect_bootstrap_words_locked(l1cap)
+                                }
                             }
                         };
                         #[cfg(feature = "usb-cdc")]
@@ -3817,6 +3846,14 @@ fn main() -> ! {
                             dpll.touch_schedule(t_cap0.wrapping_add(
                                 (det.p0_idx as u64 * 1_000_000u64) / (board::WORK_RATE_HZ as u64),
                             ));
+                            last_p0 = det.p0_idx;
+                            last_met = det.peak_metric;
+                            #[cfg(feature = "usb-cdc")]
+                            {
+                                last_pom = det.peak_over_mean;
+                            }
+                            last_partner_d = det.partner_delta;
+                            sec_hits = sec_hits.wrapping_add(1);
                         }
                         // Room for L1 is judged against the whole capture, not
                         // the detect prefix.

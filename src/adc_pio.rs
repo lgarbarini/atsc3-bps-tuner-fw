@@ -219,6 +219,7 @@ impl AdcCapture {
 /// Unpack a captured word buffer into individual u8 samples via a closure,
 /// avoiding a second large buffer. `f` is called with each sample in order.
 #[inline]
+#[allow(dead_code)]
 pub fn for_each_sample(words: &[u32], mut f: impl FnMut(u8)) {
     for w in words {
         let b = w.to_le_bytes();

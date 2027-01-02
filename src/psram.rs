@@ -89,8 +89,8 @@ unsafe fn place_boot_code(dst_buf: &mut [u32]) -> Option<BootFns> {
     let dst = dst_addr as *mut u8;
     copy_sram(src, dst, n);
     let base = src as usize;
-    let enter_off = (psram_enter_quad as usize & !1).wrapping_sub(base);
-    let prog_off = (program_m1 as usize & !1).wrapping_sub(base);
+    let enter_off = (psram_enter_quad as *const () as usize & !1).wrapping_sub(base);
+    let prog_off = (program_m1 as *const () as usize & !1).wrapping_sub(base);
     if enter_off >= n || prog_off >= n {
         return None;
     }
@@ -159,15 +159,74 @@ pub fn install() -> Result<(), &'static str> {
     let qmi = unsafe { &*rp235x_hal::pac::QMI::ptr() };
     let m0_before = qmi.m0_timing().read().bits();
 
+    let init_timing = if crate::board::SYS_CLOCK_HZ > 200_000_000 {
+        m1_timing_word_div(2, 6)
+    } else {
+        m1_timing_word(1)
+    };
     let mut id = [0u8; 7];
     // `free` restores PRIMASK. `enable()` would turn IRQs on if main had not yet.
     let rc = cortex_m::interrupt::free(|_| unsafe {
         let rc = (boot.enter_quad)(id.as_mut_ptr());
         if rc == 0 {
-            (boot.program_m1)(m1_timing_word(1));
+            // Boot with clkdiv=6 at 300 MHz until rxdelay calibration completes.
+            (boot.program_m1)(init_timing);
         }
         rc
     });
+
+    // Sweep rxdelay 0..=7 across clkdiv [3, 4, 6] and select the widest passing eye center.
+    let mut final_m1_timing = init_timing;
+    if rc == 0 && crate::board::SYS_CLOCK_HZ > 200_000_000 {
+        const CAL_WORDS: usize = 64;
+        let cal_pat = |i: usize| -> u32 {
+            0xA55A_3CC3u32
+                ^ ((i as u32).wrapping_mul(0x9E37_79B9))
+                ^ if i & 1 == 0 { 0x0F0F_F0F0 } else { 0xF0F0_0F0F }
+        };
+        let cal_dst = (vma + PSRAM_UNCACHED_DELTA) as *mut u32;
+        let cal_cached = vma as *const u32;
+        for i in 0..CAL_WORDS {
+            unsafe { cal_dst.add(i).write_volatile(cal_pat(i)) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        unsafe { asm!("dsb") };
+
+        let mut picked = None;
+        for &clkdiv in &[3u32, 4u32, 6u32] {
+            let mut pass_mask = 0u8;
+            for rx in 0u32..8 {
+                let timing = m1_timing_word_div(rx, clkdiv);
+                cortex_m::interrupt::free(|_| unsafe {
+                    (boot.program_m1)(timing);
+                });
+                invalidate_lines(vma - XIP_BASE, CAL_WORDS * 4);
+                let mut ok = true;
+                for i in 0..CAL_WORDS {
+                    let got = unsafe { cal_cached.add(i).read_volatile() };
+                    if got != cal_pat(i) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    pass_mask |= 1u8 << rx;
+                }
+            }
+            if let Some(best_rx) = widest_run_center(pass_mask) {
+                let timing = m1_timing_word_div(best_rx, clkdiv);
+                cortex_m::interrupt::free(|_| unsafe {
+                    (boot.program_m1)(timing);
+                });
+                picked = Some(timing);
+                break;
+            }
+        }
+        if let Some(t) = picked {
+            final_m1_timing = t;
+        }
+    }
+
     // Capture will reuse this buffer. Drop the executable copy first.
     unsafe {
         core::ptr::write_bytes(boot.wipe, 0, boot.wipe_n);
@@ -257,7 +316,7 @@ pub fn install() -> Result<(), &'static str> {
         copy_cycles / hz_per_ms,
         check_cycles / hz_per_ms,
         m0_before,
-        m1_timing_word(1),
+        final_m1_timing,
         id.iter().position(|&b| b == PSRAM_KGD).unwrap_or(0xff) as u8,
         main_stack
     );
@@ -286,21 +345,56 @@ fn invalidate_lines(offset: usize, len: usize) {
     }
 }
 
-/// Quad read `EB`, 24 dummy bits. Quad write `38`. Same word the bring-up
-/// test printed as `m1 timing=61a48102` at rxdelay 1.
+/// Pick the center bit index of the longest contiguous run of 1-bits in `mask`.
+#[cfg_attr(not(feature = "sysclk-300"), allow(dead_code))]
+fn widest_run_center(mask: u8) -> Option<u32> {
+    let mut best_start = 0u32;
+    let mut best_len = 0u32;
+    let mut cur_start = 0u32;
+    let mut cur_len = 0u32;
+    for bit in 0u32..8 {
+        if (mask & (1u8 << bit)) != 0 {
+            if cur_len == 0 {
+                cur_start = bit;
+            }
+            cur_len += 1;
+            if cur_len > best_len {
+                best_len = cur_len;
+                best_start = cur_start;
+            }
+        } else {
+            cur_len = 0;
+        }
+    }
+    if best_len == 0 {
+        None
+    } else {
+        Some(best_start + best_len / 2)
+    }
+}
+
+/// Quad read `EB`, 24 dummy bits. Quad write `38`. Scales all timing fields to
+/// `SYS_CLOCK_HZ` so APS6404L `tCPH` (≥50 ns) and `tCEM` (≤8 µs) hold at both
+/// 150 MHz (`clkdiv=2` → 75 MHz) and 300 MHz (`clkdiv=3` → 100 MHz).
 fn m1_timing_word(rxdelay: u32) -> u32 {
-    const SYS: u64 = 150_000_000;
+    let clkdiv = ((crate::board::SYS_CLOCK_HZ + 109_000_000 - 1) / 109_000_000).max(2);
+    m1_timing_word_div(rxdelay, clkdiv)
+}
+
+fn m1_timing_word_div(rxdelay: u32, clkdiv: u32) -> u32 {
+    let sys = crate::board::SYS_CLOCK_HZ as u64;
     const MAX_SELECT_FS64: u64 = 125_000_000;
-    const MIN_DESELECT_FS: u64 = 50_000_000;
-    let fs = 1_000_000_000_000_000u64 / SYS;
-    let max_select = (MAX_SELECT_FS64 / fs) as u32;
-    let min_deselect = ((MIN_DESELECT_FS + fs - 1) / fs) as u32;
-    let clkdiv = (crate::board::SYS_CLOCK_HZ + 109_000_000 - 1) / 109_000_000;
-    clkdiv
-        | (rxdelay << 8)
+    const MIN_DESELECT_FS: u64 = 53_000_000;
+    let fs = 1_000_000_000_000_000u64 / sys;
+    let max_select = ((MAX_SELECT_FS64 / fs) as u32).min(63);
+    let min_deselect = (((MIN_DESELECT_FS + fs - 1) / fs) as u32).min(31);
+    let sel_setup = if crate::board::SYS_CLOCK_HZ > 200_000_000 { 1u32 } else { 0u32 };
+    (clkdiv & 0xff)
+        | ((rxdelay & 0x7) << 8)
         | (min_deselect << 12)
         | (max_select << 17)
         | (3 << 23)
+        | (sel_setup << 25)
         | (2 << 28)
         | (1 << 30)
 }
@@ -313,12 +407,14 @@ fn m1_timing_word(rxdelay: u32) -> u32 {
 #[link_section = ".sram_boot_src"]
 #[inline(never)]
 unsafe fn psram_enter_quad(id: *mut u8) -> u32 {
+    const DIRECT_CLKDIV: u32 = if crate::board::SYS_CLOCK_HZ > 200_000_000 { 60 } else { 30 };
+    const RESET_NOPS: u32 = if crate::board::SYS_CLOCK_HZ > 200_000_000 { 16_000 } else { 8_000 };
     let csr = QMI_CSR;
     let tx = QMI_CSR.add(1);
     let rx = QMI_CSR.add(2);
     let mut spin = 2_000_000u32;
 
-    csr.write_volatile((30 << 22) | CSR_EN);
+    csr.write_volatile((DIRECT_CLKDIV << 22) | CSR_EN);
     let rc = 'run: {
         if !wait_busy(csr, &mut spin) {
             break 'run 2;
@@ -362,7 +458,7 @@ unsafe fn psram_enter_quad(id: *mut u8) -> u32 {
             break 'run 2;
         }
         let mut d = 0u32;
-        while d < 8_000 {
+        while d < RESET_NOPS {
             asm!("nop");
             d += 1;
         }
@@ -457,8 +553,9 @@ unsafe fn cs1_byte(csr: *mut u32, tx: *mut u32, rx: *mut u32, spin: &mut u32, wo
 #[link_section = ".sram_boot_src"]
 #[inline(always)]
 fn cs_gap() {
+    const CS_GAP_NOPS: u32 = if crate::board::SYS_CLOCK_HZ > 200_000_000 { 128 } else { 64 };
     let mut d = 0u32;
-    while d < 64 {
+    while d < CS_GAP_NOPS {
         unsafe { asm!("nop") };
         d += 1;
     }
