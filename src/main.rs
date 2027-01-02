@@ -909,6 +909,25 @@ fn handle_at<P: OutputPin>(
             usb_io::respond_ok_with(body.as_str());
             AtEffect::None
         }
+        AtAction::SetPi(tau, lpf) => {
+            timebase::set_pi_params(tau, lpf);
+            usb_io::respond_ok();
+            usb_io::log_fmt(format_args!("AT+PI={tau},{lpf} (freq-steered)"));
+            AtEffect::None
+        }
+        AtAction::QueryPi => {
+            let (tau_max, lpf, cur_tau, e_lpf, prop_mppb) = tb.pi_info();
+            let mut body: heapless::String<128> = heapless::String::new();
+            let _ = core::fmt::Write::write_fmt(
+                &mut body,
+                format_args!(
+                    "+PI: tau={tau_max},lpf={lpf},cur_tau={:.0},e_lpf_ns={e_lpf},prop_mppb={prop_mppb}",
+                    cur_tau
+                ),
+            );
+            usb_io::respond_ok_with(body.as_str());
+            AtEffect::None
+        }
         AtAction::SetPlpLog(en) => {
             plp_log::set_enabled(en);
             usb_io::respond_ok();

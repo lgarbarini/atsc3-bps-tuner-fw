@@ -122,6 +122,11 @@ pub enum AtAction {
     SetFreeRun(bool),
     /// `AT+FREERUN?`
     QueryFreeRun,
+    /// `AT+PI=<tau_s>,<lpf_s>` — set locked PI time constant (`10..=200` s)
+    /// and phase-error LPF (`0..=60` s).
+    SetPi(u16, u16),
+    /// `AT+PI?`
+    QueryPi,
     /// Parse / unknown command failure (line looked like AT).
     Error,
     /// Noise / empty / non-AT line — do not emit ERROR.
@@ -221,6 +226,9 @@ pub fn parse(line: &str) -> AtAction {
     if eq_ignore_case(line, "AT+FREERUN?") {
         return AtAction::QueryFreeRun;
     }
+    if eq_ignore_case(line, "AT+PI?") {
+        return AtAction::QueryPi;
+    }
 
     // Prefix forms: AT+TUNE=, AT+FREQ=, AT+DELAY=, AT+LOG=, AT+PS=, AT+SCAN=, AT+PPSDIFF=
     if let Some(rest) = strip_prefix_ci(line, "AT+PS=") {
@@ -296,6 +304,20 @@ pub fn parse(line: &str) -> AtAction {
         return match parse_u32(rest.trim()) {
             Some(0) => AtAction::SetFreeRun(false),
             Some(1) => AtAction::SetFreeRun(true),
+            _ => AtAction::Error,
+        };
+    }
+    if let Some(rest) = strip_prefix_ci(line, "AT+PI=") {
+        let mut it = rest.trim().splitn(2, ',');
+        let tau = it.next().and_then(|v| parse_u32(v.trim()));
+        let lpf = match it.next() {
+            Some(v) => parse_u32(v.trim()),
+            None => Some(0),
+        };
+        return match (tau, lpf) {
+            (Some(t), Some(l)) if (10..=200).contains(&t) && l <= 60 => {
+                AtAction::SetPi(t as u16, l as u16)
+            }
             _ => AtAction::Error,
         };
     }

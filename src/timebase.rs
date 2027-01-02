@@ -77,25 +77,22 @@ const L1_PHASE_GAIN_DEN: i64 = 2;
 /// |phase_err| ≥ this → full (coarse) phase step. Must stay below
 /// [`L1_PHASE_REJECT_NS`].
 const L1_PHASE_FULL_STEP_NS: i64 = 5_000_000; // 5 ms
-/// Locked PI loop (A/322 L1 fixes, about 2 Hz). Continuous form:
-/// `dθ/dt = f + Kp·e`, `df/dt = Ki·e`, `Kp = 2ζ/τ`, `Ki = 1/τ²`, applied per
-/// fix with the time since the previous steered fix. τ ramps from
-/// [`PI_TAU_MIN_S`] to [`PI_TAU_MAX_S`] over [`PI_TAU_RAMP_S`] of locked
-/// operation so a fresh lock still pulls in quickly.
+/// Frequency-steered locked PI loop (A/322 L1 fixes) with a 1st-order LPF on
+/// phase error:
+/// `e_f' = (e - e_f) / τ_f`, `f_int' = e_f / τ²`, `f_out = f_int + (2ζ/τ)·e_f`.
 ///
-/// τ_max of 25 s is set near where the TCXO and station Allan deviations cross:
-/// shorter lets L1 noise into the clock, longer lets TCXO temperature wander
-/// through.
-pub const PI_TAU_MIN_S: f32 = 8.0;
-pub const PI_TAU_MAX_S: f32 = 25.0;
+/// τ ramps from [`PI_TAU_MIN_S`] to `pi_tau_max_s` (default [`PI_TAU_MAX_S`])
+/// over [`PI_TAU_RAMP_S`] of locked operation, and `τ_f` scales proportionally
+/// (`pi_lpf_s · τ / pi_tau_max_s`).
+pub const PI_TAU_MIN_S: f32 = 10.0;
+pub const PI_TAU_MAX_S: f32 = 38.0;
+pub const PI_LPF_MAX_S: f32 = 8.0;
 const PI_TAU_RAMP_S: f32 = 300.0;
-const PI_ZETA: f32 = 1.0;
+const PI_ZETA: f32 = 0.90;
 /// Time step used for one fix is clamped to this (s): after a long gap the
 /// accumulated phase is mostly TCXO drift, not something to integrate at
 /// full weight.
 const PI_DT_MAX_S: f32 = 10.0;
-/// Proportional fraction of the error applied by one fix is capped here.
-const PI_KP_MAX: f32 = 0.5;
 /// A fix uses `dt` no longer than this fraction of τ, keeping the integral's
 /// per-update gain `Ki·dt²` at or below ~0.5 when fixes are sparse.
 const PI_DT_TAU_MAX: f32 = 0.7;
@@ -358,12 +355,13 @@ pub struct Timebase {
     /// `AT+FREERUN`: no phase steps and no rate changes from any loop. L1
     /// fixes are still measured and logged.
     pub free_run: bool,
-    /// Mean rate the locked fractional phase steps supply (ppb, EMA ~2 min).
-    /// The integral's dead band leaves this outside `ppb`; free-run adds it
-    /// so the held rate matches the disciplined one.
-    step_rate_ema_ppb: f32,
-    /// Frequency correction in micro-ppb; `ppb` is this rounded, for logs.
+    /// Integral frequency correction in micro-ppb; free-run holds this rate.
     freq_uppb: i64,
+    /// Proportional frequency term in micro-ppb (0 outside locked PI).
+    /// Active NCO addend uses `freq_uppb + prop_uppb`.
+    prop_uppb: i64,
+    /// 1st-order low-pass filtered L1 phase error (ns).
+    pi_err_lpf: f32,
     /// Seconds of locked PI operation since lock (τ ramp).
     pi_locked_s: f32,
     /// EMA of |residual| of accepted locked fixes (ns).
@@ -399,6 +397,19 @@ pub struct Timebase {
 #[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
 static FREE_RUN_REQ: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
+/// Runtime-tunable locked PI parameters (`AT+PI=<tau_s>,<lpf_s>`), in seconds.
+static PI_TAU_MAX_CFG: core::sync::atomic::AtomicU16 =
+    core::sync::atomic::AtomicU16::new(PI_TAU_MAX_S as u16);
+static PI_LPF_CFG: core::sync::atomic::AtomicU16 =
+    core::sync::atomic::AtomicU16::new(PI_LPF_MAX_S as u16);
+
+/// Update locked PI parameters on the fly (`AT+PI=<tau_s>,<lpf_s>`).
+#[cfg(all(feature = "bps-track", feature = "usb-cdc"))]
+pub fn set_pi_params(tau_max_s: u16, lpf_s: u16) {
+    PI_TAU_MAX_CFG.store(tau_max_s.clamp(PI_TAU_MIN_S as u16, 200), core::sync::atomic::Ordering::Relaxed);
+    PI_LPF_CFG.store(lpf_s.min(60), core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Ask the main loop to enter (`true`) or leave free-run.
 #[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
 pub fn request_free_run(on: bool) {
@@ -418,8 +429,9 @@ impl Timebase {
             freeze_ppb: false,
             fll_step_credit_ns: 0,
             free_run: false,
-            step_rate_ema_ppb: 0.0,
             freq_uppb: 0,
+            prop_uppb: 0,
+            pi_err_lpf: 0.0,
             pi_locked_s: 0.0,
             pi_noise_ns: 100.0,
             pi_rejects: 0,
@@ -440,14 +452,29 @@ impl Timebase {
     }
 
     /// Forget the locked PI's per-fix history (time step, ramp reference,
-    /// gate streak) and restart its τ ramp. The rate itself is kept.
+    /// gate streak, LPF state) and restart its τ ramp. The integral rate is kept.
     fn reset_pi(&mut self) {
         self.pi_locked_s = 0.0;
         self.pi_rejects = 0;
+        self.pi_err_lpf = 0.0;
+        self.prop_uppb = 0;
         self.has_fix = false;
         self.last_fix_local = Time96::ZERO;
         self.prev_resid_ns = None;
         self.gated_signs = 0;
+        self.reprogram_addend();
+    }
+
+    /// `(tau_max_s, lpf_s, cur_tau_s, e_lpf_ns, prop_mppb)` for `AT+PI?`.
+    #[cfg(all(feature = "bps-track", feature = "usb-cdc"))]
+    pub fn pi_info(&self) -> (u16, u16, f32, i32, i64) {
+        (
+            PI_TAU_MAX_CFG.load(core::sync::atomic::Ordering::Relaxed),
+            PI_LPF_CFG.load(core::sync::atomic::Ordering::Relaxed),
+            self.pi_tau_s(),
+            self.pi_err_lpf as i32,
+            self.prop_uppb / 1_000,
+        )
     }
 
     /// Set the rate to `target_ppb` outright (CFO-median recovery). Returns
@@ -457,31 +484,42 @@ impl Timebase {
             return 0;
         }
         let before = self.ppb;
+        self.prop_uppb = 0;
         self.add_freq_uppb(target_ppb as i64 * 1_000_000 - self.freq_uppb);
-        self.step_rate_ema_ppb = 0.0;
         self.reset_pi();
         self.rate_learned = true;
         self.phase_reset_pending = true;
         self.ppb - before
     }
 
-    /// Add `d` micro-ppb to the frequency correction and reprogram the NCO.
+    /// Advance `self.t` to `cyccnt()` at the previous addend, then reprogram
+    /// `self.addend` and `self.ppb` from `freq_uppb + prop_uppb`.
+    fn reprogram_addend(&mut self) {
+        if self.primed {
+            self.sync(cyccnt());
+        }
+        let total = (self.freq_uppb.saturating_add(self.prop_uppb))
+            .clamp(-PPB_MAX_UPPB, PPB_MAX_UPPB);
+        self.ppb = ((total + total.signum() * 500_000) / 1_000_000) as i32;
+        let nom = ADDEND_NOM as i128;
+        let corr = nom * total as i128 / 1_000_000_000_000_000;
+        self.addend = (nom + corr).max(1) as u64;
+    }
+
+    /// Add `d` micro-ppb to the integral frequency correction and reprogram the NCO.
     fn add_freq_uppb(&mut self, d: i64) {
         self.freq_uppb = (self.freq_uppb + d).clamp(-PPB_MAX_UPPB, PPB_MAX_UPPB);
-        self.ppb = ((self.freq_uppb + self.freq_uppb.signum() * 500_000) / 1_000_000) as i32;
-        let nom = ADDEND_NOM as i128;
-        let corr = nom * self.freq_uppb as i128 / 1_000_000_000_000_000;
-        self.addend = (nom + corr).max(1) as u64;
+        self.reprogram_addend();
     }
 
     fn add_ppb(&mut self, d: i32) {
         self.add_freq_uppb(d as i64 * 1_000_000);
     }
 
-    /// Frequency correction in milli-ppb (logging).
+    /// Active NCO frequency correction in milli-ppb (integral + proportional).
     #[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
     pub fn freq_mppb(&self) -> i64 {
-        self.freq_uppb / 1_000
+        self.freq_uppb.saturating_add(self.prop_uppb) / 1_000
     }
 
     /// Current PI time constant (s), or 0 before the locked loop runs.
@@ -489,7 +527,17 @@ impl Timebase {
         if self.pi_locked_s <= 0.0 {
             return 0.0;
         }
-        PI_TAU_MIN_S + (PI_TAU_MAX_S - PI_TAU_MIN_S) * (self.pi_locked_s / PI_TAU_RAMP_S).min(1.0)
+        let tau_max = (PI_TAU_MAX_CFG.load(core::sync::atomic::Ordering::Relaxed) as f32).max(PI_TAU_MIN_S);
+        PI_TAU_MIN_S + (tau_max - PI_TAU_MIN_S) * (self.pi_locked_s / PI_TAU_RAMP_S).min(1.0)
+    }
+
+    fn effective_lpf_s(&self, tau: f32) -> f32 {
+        let lpf = PI_LPF_CFG.load(core::sync::atomic::Ordering::Relaxed) as f32;
+        let tau_max = (PI_TAU_MAX_CFG.load(core::sync::atomic::Ordering::Relaxed) as f32).max(PI_TAU_MIN_S);
+        if lpf <= 0.0 {
+            return 0.0;
+        }
+        lpf * (tau / tau_max).min(1.0)
     }
 
     /// Recent residual scale (ns, about one sigma).
@@ -497,22 +545,23 @@ impl Timebase {
         self.pi_noise_ns * 1.25
     }
 
-    /// Apply a pending [`request_free_run`]. Entering folds the mean phase
-    /// step rate into `ppb` (so the clock does not walk off by that rate)
-    /// and returns `Some((true, ppb_added))`; leaving returns
-    /// `Some((false, 0))`.
+    /// Apply a pending [`request_free_run`]. Entering drops the proportional
+    /// term so free-run holds the pure integral rate `freq_uppb` and returns
+    /// `Some((true, 0))`; leaving returns `Some((false, 0))`.
     #[cfg_attr(not(feature = "usb-cdc"), allow(dead_code))]
     pub fn service_free_run(&mut self) -> Option<(bool, i32)> {
         match FREE_RUN_REQ.swap(0, core::sync::atomic::Ordering::Relaxed) {
             1 if !self.free_run => {
-                let add = self.step_rate_ema_ppb as i32;
-                self.add_ppb(add);
+                self.prop_uppb = 0;
+                self.pi_err_lpf = 0.0;
+                self.reprogram_addend();
                 self.free_run = true;
-                Some((true, add))
+                Some((true, 0))
             }
             2 if self.free_run => {
                 self.free_run = false;
-                self.step_rate_ema_ppb = 0.0;
+                self.pi_err_lpf = 0.0;
+                self.prop_uppb = 0;
                 Some((false, 0))
             }
             _ => None,
@@ -639,14 +688,15 @@ impl Timebase {
         if !rate_locked || coarse {
             self.pi_locked_s = 0.0;
             self.pi_rejects = 0;
+            self.pi_err_lpf = 0.0;
+            if self.prop_uppb != 0 {
+                self.prop_uppb = 0;
+                self.reprogram_addend();
+            }
         }
         // Stamps after a phase step at this fix are later by the step, so the
         // next fix's ramp reference is this residual minus the step.
         let mut resid_after = phase_err as f32;
-        // The step is the loop's proportional term (counts toward the mean
-        // step rate free-run folds into `ppb`). False for a gate-exhausted
-        // phase jump.
-        let mut pi_step = pi;
 
         let mut freq_step = 0i32;
         let step_ns = if !steer {
@@ -690,8 +740,12 @@ impl Timebase {
                     self.rate_learned = true;
                 }
                 self.pi_locked_s = 0.0;
+                self.pi_err_lpf = 0.0;
+                if self.prop_uppb != 0 {
+                    self.prop_uppb = 0;
+                    self.reprogram_addend();
+                }
                 resid_after = 0.0;
-                pi_step = false;
                 phase_err
             } else {
                 // A ramp fix's noise is its change from the last fix, not its
@@ -708,27 +762,41 @@ impl Timebase {
                 };
                 if self.pi_locked_s <= 0.0 {
                     self.pi_locked_s = 1e-3;
+                    self.pi_err_lpf = e;
                 }
                 let tau = self.pi_tau_s();
                 let dt_k = dt.min(PI_DT_TAU_MAX * tau);
-                let kp = (2.0 * PI_ZETA * dt_k / tau).min(PI_KP_MAX);
-                // e/τ² · dt is ns/s = ppb; ×1e6 → µppb.
-                // No update moves the rate by more than the frequency that
-                // could have built this residual since the last used fix
-                // (residual change / interval). After a drought the PI term `e·dt/τ²`
-                // read 3.4 us built over 86 s as a 200 ppb error, not 40.
+                // 1st-order LPF on phase error.
+                let lpf_tau = self.effective_lpf_s(tau);
+                let e_use = if lpf_tau > 0.01 {
+                    let alpha = 1.0 - libm::expf(-dt / lpf_tau);
+                    self.pi_err_lpf += alpha * (e - self.pi_err_lpf);
+                    self.pi_err_lpf
+                } else {
+                    self.pi_err_lpf = e;
+                    e
+                };
+                // Integral term: e_use / τ² · dt (ns/s = ppb; ×1e6 → µppb).
+                // Guard against drought windup when fixes were absent >2 s.
                 let since_s = (interval_ns.max(0) as f32 * 1e-9).max(dt);
                 let moved = (e - self.last_used_resid_ns).abs();
-                let df_cap = PI_DF_MAX_PPB.min(moved / since_s);
-                let df_ppb = (e * dt_k / (tau * tau)).clamp(-df_cap, df_cap);
+                let df_cap = if since_s > 2.0 {
+                    PI_DF_MAX_PPB.min((moved / since_s).max(e.abs() / since_s))
+                } else {
+                    PI_DF_MAX_PPB
+                };
+                let df_ppb = (e_use * dt_k / (tau * tau)).clamp(-df_cap, df_cap);
                 let df_uppb = (df_ppb * 1.0e6) as i64;
+                // Proportional frequency term (ppb → µppb).
+                let f_prop_ppb =
+                    ((2.0 * PI_ZETA / tau) * e_use).clamp(-PI_DF_MAX_PPB, PI_DF_MAX_PPB);
+                self.prop_uppb = (f_prop_ppb * 1.0e6) as i64;
                 self.add_freq_uppb(df_uppb);
                 freq_step = ((df_uppb + df_uppb.signum() * 500_000) / 1_000_000) as i32;
                 self.rate_learned = true;
                 self.pi_locked_s += dt;
-                let step = (e * kp) as i64;
-                resid_after = e - step as f32;
-                step
+                resid_after = e;
+                0i64
             }
         } else {
             ((phase_err as i128 * L1_PHASE_GAIN_NUM as i128) / L1_PHASE_GAIN_DEN as i128) as i64
@@ -742,10 +810,6 @@ impl Timebase {
             self.last_used_resid_ns = resid_after;
         }
 
-        if steer && step_ns != 0 && pi_step && interval_ns > 0 {
-            let r = step_ns as f32 * 1e9 / interval_ns as f32;
-            self.step_rate_ema_ppb += (r - self.step_rate_ema_ppb) / 256.0;
-        }
         if steer && step_ns != 0 {
             self.t.add_ns(step_ns);
             // Next bootstrap stamp is later by step_ns. The FLL must not
